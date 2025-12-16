@@ -47,7 +47,20 @@ app_launcher = AppLauncher(enable_cameras=True, device="cuda", headless=True)
 simulation_app = app_launcher.app
 
 from human_plan.ego_bench_eval.utils import (
-    ik_solve, TASK_MAX_HORIZON, TASK_INIT_EPISODE
+    ik_solve, TASK_MAX_HORIZON, TASK_INIT_EPISODE,
+    smooth_action, repeat_action, hand_actuation_net
+)
+from human_plan.utils.mano.forward import (
+   mano_forward_retarget
+)
+from human_plan.dataset_preprocessing.utils.mano_utils import (
+  mano_to_inspire_mapping
+)
+from human_plan.utils.nn_retarget import (
+    infer,
+)
+from llava.data.utils import (
+  denorm_hand_dof
 )
 import gymnasium as gym
 from omni.isaac.lab_tasks.utils import parse_env_cfg
@@ -99,11 +112,19 @@ class BaseClient:
         self.table_idx = task_args.table_idx
         self.smooth_weight = model_args.smooth_weight
         self.hand_smooth_weight = model_args.hand_smooth_weight
+        self.max_horizon = TASK_MAX_HORIZON.get(self.task_name, 400)
         self.save_frames = task_args.save_frames
         self.project_trajs = task_args.project_trajs
         self.result_saving_path = task_args.result_saving_path
         self.data_args = data_args
         self.future_index = data_args.future_index
+        
+        # Initialize action history buffers for EEFClient
+        if isinstance(self, EEFClient):
+            self.action_hist_left_arm = deque(maxlen=self.hist_len)
+            self.action_hist_right_arm = deque(maxlen=self.hist_len)
+            self.action_hist_left_hand = deque(maxlen=self.hist_len)
+            self.action_hist_right_hand = deque(maxlen=self.hist_len)
         
         # Setup randomization
         assert self.task_name in seed_map
@@ -361,6 +382,12 @@ class EEFClient(BaseClient):
         self.right_ik_commands_world = None
         self.left_ik_commands_robot = None
         self.right_ik_commands_robot = None
+        
+        # Action history buffers for smoothing
+        self.action_hist_left_arm = None
+        self.action_hist_right_arm = None
+        self.action_hist_left_hand = None
+        self.action_hist_right_hand = None
     
     def setup_env(self):
         """Setup environment (calls parent, then adds IK setup)"""
@@ -380,12 +407,100 @@ class EEFClient(BaseClient):
         self.right_ik_commands_world = torch.zeros(self.env.unwrapped.scene.num_envs, self.right_ik_controller.action_dim, device=self.env.unwrapped.robot.device)
         self.right_ik_commands_robot = torch.zeros(self.env.unwrapped.scene.num_envs, self.right_ik_controller.action_dim, device=self.env.unwrapped.robot.device)
     
+    def mano_post_process(self, left_mano_hand, right_mano_hand):
+        """Process MANO hand parameters to get hand DOF
+        
+        Args:
+            left_mano_hand: (N, 15) - Left hand MANO parameters (numpy array)
+            right_mano_hand: (N, 15) - Right hand MANO parameters (numpy array)
+            
+        Returns:
+            left_qpos_multi_step: (N, 12) - Left hand joint positions (numpy array)
+            right_qpos_multi_step: (N, 12) - Right hand joint positions (numpy array)
+        """
+        # Convert to tensor
+        left_mano_hand = torch.tensor(left_mano_hand, device="cuda", dtype=torch.float32)
+        right_mano_hand = torch.tensor(right_mano_hand, device="cuda", dtype=torch.float32)
+        
+        left_denormed_dof = denorm_hand_dof(
+            left_mano_hand
+        ).float()
+        left_denormed_dof[..., 6:] = 0
+
+        right_denormed_dof = denorm_hand_dof(
+            right_mano_hand
+        ).float()
+        right_denormed_dof[..., 6:] = 0
+
+        left_hand3d_kps_forretarget = mano_forward_retarget(
+            left_denormed_dof,
+            is_right=False
+        ).detach()
+        left_hand3d_kps_forretarget = left_hand3d_kps_forretarget[:, mano_to_inspire_mapping][:, 1:]
+
+        right_hand3d_kps_forretarget = mano_forward_retarget(
+            right_denormed_dof,
+            is_right=True
+        ).detach()
+        right_hand3d_kps_forretarget = right_hand3d_kps_forretarget[:, mano_to_inspire_mapping][:, 1:]
+        
+        hand_dof = infer(
+            hand_actuation_net, 
+            left_hand3d_kps_forretarget.reshape(-1, 15),
+            right_hand3d_kps_forretarget.reshape(-1, 15)
+        )
+        left_qpos_multi_step = hand_dof[:, :12].detach().cpu().numpy()
+        right_qpos_multi_step = hand_dof[:, 12:].detach().cpu().numpy()
+        return left_qpos_multi_step, right_qpos_multi_step
+    
+    def repeat_smooth_action(self, left_ee_pose, right_ee_pose, left_qpos_multi_step, right_qpos_multi_step):
+        """Apply repeat_action and smooth actions
+        
+        Args:
+            left_ee_pose: Left end-effector pose (numpy array)
+            right_ee_pose: Right end-effector pose (numpy array)
+            left_qpos_multi_step: Left hand joint positions (numpy array)
+            right_qpos_multi_step: Right hand joint positions (numpy array)
+            
+        Returns:
+            smoothed_left_ee_pose: Smoothed left end-effector pose
+            smoothed_right_ee_pose: Smoothed right end-effector pose
+            smoothed_left_qpos: Smoothed left hand joint positions
+            smoothed_right_qpos: Smoothed right hand joint positions
+        """
+        self.action_hist_left_arm.append(repeat_action(left_ee_pose, self.future_index))
+        self.action_hist_right_arm.append(repeat_action(right_ee_pose, self.future_index))
+        self.action_hist_left_hand.append(repeat_action(left_qpos_multi_step, self.future_index))
+        self.action_hist_right_hand.append(repeat_action(right_qpos_multi_step, self.future_index))
+        
+        smoothed_left_ee_pose = smooth_action(self.hist_len, self.smooth_weight, self.action_hist_left_arm)
+        smoothed_right_ee_pose = smooth_action(self.hist_len, self.smooth_weight, self.action_hist_right_arm)
+        smoothed_left_qpos = smooth_action(self.hist_len, self.hand_smooth_weight, self.action_hist_left_hand)
+        smoothed_right_qpos = smooth_action(self.hist_len, self.hand_smooth_weight, self.action_hist_right_hand)
+        return smoothed_left_ee_pose, smoothed_right_ee_pose, smoothed_left_qpos, smoothed_right_qpos
+    
     def infer(self, rgb_obs, env_results, task_name, config=None):
         """Call model inference and return EEF poses + hand qpos"""
         response = super().infer(rgb_obs, env_results, task_name, config)
         
+        # Extract raw outputs from server
+        action_data = response["action"]
+        left_ee_pose = np.array(action_data["left_ee_pose"])
+        right_ee_pose = np.array(action_data["right_ee_pose"])
+        left_mano_hand = np.array(action_data["left_mano_hand"])
+        right_mano_hand = np.array(action_data["right_mano_hand"])
+        
+        left_qpos_multi_step, right_qpos_multi_step = self.mano_post_process(left_mano_hand, right_mano_hand)
+        smoothed_left_ee_pose, smoothed_right_ee_pose, smoothed_left_qpos, smoothed_right_qpos = \
+            self.repeat_smooth_action(left_ee_pose, right_ee_pose, left_qpos_multi_step, right_qpos_multi_step)
+        
         return {
-            "action": response["action"],
+            "action": {
+                "left_ee_pose": smoothed_left_ee_pose.tolist(),
+                "right_ee_pose": smoothed_right_ee_pose.tolist(),
+                "left_qpos_multi_step": smoothed_left_qpos.tolist(),
+                "right_qpos_multi_step": smoothed_right_qpos.tolist(),
+            },
             "vis": response["vis"]
         }
     

@@ -21,22 +21,27 @@ from starVLA.utils.rotation_convert import delta2abs
 from human_plan.utils.mano.forward import (
    mano_forward_retarget
 )
-# from human_plan.vila_eval.utils.load_model import load_model_eval
-# from human_plan.ego_bench_eval.utils import (
-#     process_proprio_input,
-#     process_input,
-#     ik_eval_single_step,
-#     get_language_instruction,
-#     smooth_action,
-#     repeat_action
-# )
-# from human_plan.dataset_preprocessing.utils.mano_utils import (
-#   mano_to_inspire_mapping
-# )
-# from human_plan.utils.nn_retarget import (
-#     HandActuationNet,
-#     infer,
-# )
+from human_plan.vila_eval.utils.load_model import load_model_eval
+from human_plan.ego_bench_eval.utils import (
+    process_proprio_input,
+    process_input,
+    # ik_eval_single_step,
+    model_infer,
+    get_language_instruction,
+    smooth_action,
+    repeat_action,
+    hand_actuation_net
+)
+from human_plan.dataset_preprocessing.utils.mano_utils import (
+  mano_to_inspire_mapping
+)
+from human_plan.utils.nn_retarget import (
+    HandActuationNet,
+    infer,
+)
+from llava.data.utils import (
+  denorm_hand_dof
+)
 from human_plan.vila_train.args import (
     VLATrainingArguments, VLAModelArguments, VLADataArguments
 )
@@ -159,20 +164,11 @@ class EgoVLAInterface(ModelInterface):
         self.data_args = data_args
         self.training_args = training_args
         self.data_args.sep_query_token = self.model_args.sep_query_token
-        self.smooth_weight = model_args.smooth_weight
-        self.hand_smooth_weight = model_args.hand_smooth_weight
-        self.hist_len = data_args.predict_future_step * data_args.future_index
-        self.future_index = data_args.future_index
-        
         self._init_history_buffers()
     
     def _init_history_buffers(self):
         """Initialize history buffers for images"""
         self.rgb_obs_hist = deque(maxlen=120)  # Image history
-        self.action_hist_left_arm = deque(maxlen=self.hist_len)
-        self.action_hist_right_arm = deque(maxlen=self.hist_len)
-        self.action_hist_left_hand = deque(maxlen=self.hist_len)
-        self.action_hist_right_hand = deque(maxlen=self.hist_len)
     
     def reset_history(self, rgb_obs=None):
         """Reset all history buffers and optionally initialize with an observation
@@ -197,7 +193,7 @@ class EgoVLAInterface(ModelInterface):
               left_ee_pose, right_ee_pose, qpos, cam_intrinsics,
               language_instruction=None, task_name=None, 
               input_hand_dof=None, raw_width=1280, raw_height=720):
-        """Perform model inference with internal history management and action smoothing
+        """Perform model inference
         
         Args:
             rgb_obs: Single RGB image (numpy array), will be resized and added to history
@@ -244,37 +240,28 @@ class EgoVLAInterface(ModelInterface):
 
         # Model inference
         with torch.inference_mode():
-            action_dict = ik_eval_single_step(raw_data_dict, self.model, self.tokenizer)
+            left_ee_pose, right_ee_pose, left_mano_hand, right_mano_hand, \
+                left_ee_trans_cam, right_ee_trans_cam, pred_3d = model_infer(
+                    raw_data_dict, self.model, self.tokenizer
+                )
         
-        # Extract raw actions
-        left_ee_pose = self.tensor_to_numpy(action_dict["left_ee_pose"])
-        right_ee_pose = self.tensor_to_numpy(action_dict["right_ee_pose"])
-        left_qpos_multi_step = self.tensor_to_numpy(action_dict["left_qpos_multi_step"])
-        right_qpos_multi_step = self.tensor_to_numpy(action_dict["right_qpos_multi_step"])
-        
-        # Apply repeat_action and add to history
-        self.action_hist_left_arm.append(repeat_action(left_ee_pose, self.future_index))
-        self.action_hist_right_arm.append(repeat_action(right_ee_pose, self.future_index))
-        self.action_hist_left_hand.append(repeat_action(left_qpos_multi_step, self.future_index))
-        self.action_hist_right_hand.append(repeat_action(right_qpos_multi_step, self.future_index))
-        
-        # Smooth actions
-        smoothed_left_ee_pose = smooth_action(self.hist_len, self.smooth_weight, self.action_hist_left_arm)
-        smoothed_right_ee_pose = smooth_action(self.hist_len, self.smooth_weight, self.action_hist_right_arm)
-        smoothed_left_qpos = smooth_action(self.hist_len, self.hand_smooth_weight, self.action_hist_left_hand)
-        smoothed_right_qpos = smooth_action(self.hist_len, self.hand_smooth_weight, self.action_hist_right_hand)
+        # Convert to numpy
+        left_ee_pose = self.tensor_to_numpy(left_ee_pose)
+        right_ee_pose = self.tensor_to_numpy(right_ee_pose)
+        left_mano_hand = self.tensor_to_numpy(left_mano_hand)
+        right_mano_hand = self.tensor_to_numpy(right_mano_hand)
         
         return {
             "action": {
-                "left_ee_pose": smoothed_left_ee_pose.tolist(),
-                "right_ee_pose": smoothed_right_ee_pose.tolist(),
-                "left_qpos_multi_step": smoothed_left_qpos.tolist(),
-                "right_qpos_multi_step": smoothed_right_qpos.tolist(),
+                "left_ee_pose": left_ee_pose.tolist(),
+                "right_ee_pose": right_ee_pose.tolist(),
+                "left_mano_hand": left_mano_hand.tolist(),
+                "right_mano_hand": right_mano_hand.tolist(),
             },
             "vis": {
-                "left_ee_trans_cam": self.tensor_to_numpy(action_dict["left_ee_trans_cam"]).tolist(),
-                "right_ee_trans_cam": self.tensor_to_numpy(action_dict["right_ee_trans_cam"]).tolist(),
-                "pred_3d": self.tensor_to_numpy(action_dict["pred_3d"]).tolist(),
+                "left_ee_trans_cam": self.tensor_to_numpy(left_ee_trans_cam).tolist(),
+                "right_ee_trans_cam": self.tensor_to_numpy(right_ee_trans_cam).tolist(),
+                "pred_3d": self.tensor_to_numpy(pred_3d).tolist(),
             }
         }
 
@@ -309,20 +296,12 @@ class WAMInterface(ModelInterface):
         self.data_args = data_args
         self.training_args = training_args
         self.data_args.sep_query_token = self.model_args.sep_query_token
-        self.smooth_weight = model_args.smooth_weight
-        self.hand_smooth_weight = model_args.hand_smooth_weight
-        self.hist_len = data_args.predict_future_step * data_args.future_index
-        self.future_index = data_args.future_index
         
         self._init_history_buffers()
     
     def _init_history_buffers(self):
-        """Initialize history buffers for images and actions"""
+        """Initialize history buffers for images"""
         self.rgb_obs_hist = deque(maxlen=120)  # Image history
-        self.action_hist_left_arm = deque(maxlen=self.hist_len)
-        self.action_hist_right_arm = deque(maxlen=self.hist_len)
-        self.action_hist_left_hand = deque(maxlen=self.hist_len)
-        self.action_hist_right_hand = deque(maxlen=self.hist_len)
     
     def reset_history(self, rgb_obs=None):
         """Reset all history buffers and optionally initialize with an observation
@@ -450,57 +429,12 @@ class WAMInterface(ModelInterface):
         right_mano_hand = np.pad(right_mano_hand, ((0, 0), (0, MANO_PARAMS_LENGTH - mano_dim)), mode="constant")
 
         return left_ee_pose, right_ee_pose, left_mano_hand, right_mano_hand, left_eef_in_cam, right_eef_in_cam, pred_3d
-
-    def mano_post_process(self, left_mano_hand, right_mano_hand):
-        left_denormed_dof = denorm_hand_dof(
-            left_mano_hand
-        ).float()
-        left_denormed_dof[..., 6:] = 0
-
-        right_denormed_dof = denorm_hand_dof(
-            right_mano_hand
-        ).float()
-        right_denormed_dof[..., 6:] = 0
-
-        left_hand3d_kps_forretarget = mano_forward_retarget(
-            left_denormed_dof,
-            is_right=False
-        ).detach()
-        left_hand3d_kps_forretarget = left_hand3d_kps_forretarget[:, mano_to_inspire_mapping][:, 1:]
-
-        right_hand3d_kps_forretarget = mano_forward_retarget(
-            right_denormed_dof,
-            is_right=True
-        ).detach()
-        right_hand3d_kps_forretarget = right_hand3d_kps_forretarget[:, mano_to_inspire_mapping][:, 1:]
-        
-        hand_dof = infer(
-            self.hand_actuation_net, 
-            left_hand3d_kps_forretarget.reshape(-1, 15),
-            right_hand3d_kps_forretarget.reshape(-1, 15)
-            )
-        left_qpos_multi_step = hand_dof[:, :12]
-        right_qpos_multi_step = hand_dof[:, 12:]
-        return left_qpos_multi_step, right_qpos_multi_step
-    
-    def repeat_smooth_action(self, action, right_ee_pose, left_qpos_multi_step, right_qpos_multi_step, future_index):
-        self.action_hist_left_arm.append(repeat_action(action, future_index))
-        self.action_hist_right_arm.append(repeat_action(right_ee_pose, self.future_index))
-        self.action_hist_left_hand.append(repeat_action(left_qpos_multi_step, self.future_index))
-        self.action_hist_right_hand.append(repeat_action(right_qpos_multi_step, self.future_index))
-        
-        # Smooth actions
-        smoothed_left_ee_pose = smooth_action(self.hist_len, self.smooth_weight, self.action_hist_left_arm)
-        smoothed_right_ee_pose = smooth_action(self.hist_len, self.smooth_weight, self.action_hist_right_arm)
-        smoothed_left_qpos = smooth_action(self.hist_len, self.hand_smooth_weight, self.action_hist_left_hand)
-        smoothed_right_qpos = smooth_action(self.hist_len, self.hand_smooth_weight, self.action_hist_right_hand)
-        return smoothed_left_ee_pose, smoothed_right_ee_pose, smoothed_left_qpos, smoothed_right_qpos
     
     def infer(self, rgb_obs, left_finger_tip, right_finger_tip, 
               left_ee_pose, right_ee_pose, qpos, cam_intrinsics,
               language_instruction=None, task_name=None, 
               input_hand_dof=None, raw_width=1280, raw_height=720, cam_extrinsics=None):
-        """Perform model inference with internal history management
+        """Perform model inference
         
         Args:
             rgb_obs: Single RGB image (numpy array), will be resized and added to history
@@ -515,6 +449,7 @@ class WAMInterface(ModelInterface):
             input_hand_dof: Optional input hand DOF flag
             raw_width: Image width
             raw_height: Image height
+            cam_extrinsics: Optional camera extrinsics matrix
             
         Returns:
             dict: Formatted response with 'action' and 'vis' keys
@@ -558,23 +493,25 @@ class WAMInterface(ModelInterface):
                 action_idx += action_dim
         
         left_ee_pose, right_ee_pose, left_mano_hand, right_mano_hand, \
-            left_eef_in_cam, right_eef_in_cam, pred_3d = self.action_post_process(action_dict, left_ee_pose, right_ee_pose, cam_extrinsics)    
+            left_eef_in_cam, right_eef_in_cam, pred_3d = self.action_post_process(action_dict, left_ee_pose, right_ee_pose, cam_extrinsics)
         
-        left_qpos_multi_step, right_qpos_multi_step = self.mano_post_process(left_mano_hand, right_mano_hand)
-
-        smoothed_left_ee_pose, smoothed_right_ee_pose, smoothed_left_qpos, smoothed_right_qpos = self.repeat_smooth_action(left_ee_pose, right_ee_pose, left_qpos_multi_step, right_qpos_multi_step, future_index)
+        # Convert to numpy
+        left_ee_pose = self.tensor_to_numpy(left_ee_pose)
+        right_ee_pose = self.tensor_to_numpy(right_ee_pose)
+        left_mano_hand = self.tensor_to_numpy(left_mano_hand)
+        right_mano_hand = self.tensor_to_numpy(right_mano_hand)
         
         return {
             "action": {
-                "left_ee_pose": smoothed_left_ee_pose.tolist(),
-                "right_ee_pose": smoothed_right_ee_pose.tolist(),
-                "left_qpos_multi_step": smoothed_left_qpos.tolist(),
-                "right_qpos_multi_step": smoothed_right_qpos.tolist(),
+                "left_ee_pose": left_ee_pose.tolist(),
+                "right_ee_pose": right_ee_pose.tolist(),
+                "left_mano_hand": left_mano_hand.tolist(),
+                "right_mano_hand": right_mano_hand.tolist(),
             },
             "vis": {
-                "left_ee_trans_cam": left_eef_in_cam.tolist(),
-                "right_ee_trans_cam": right_eef_in_cam.tolist(),
-                "pred_3d": pred_3d.tolist(),
+                "left_ee_trans_cam": self.tensor_to_numpy(left_eef_in_cam).tolist() if left_eef_in_cam is not None else None,
+                "right_ee_trans_cam": self.tensor_to_numpy(right_eef_in_cam).tolist() if right_eef_in_cam is not None else None,
+                "pred_3d": self.tensor_to_numpy(pred_3d).tolist() if pred_3d is not None else None,
             }
         }
 
