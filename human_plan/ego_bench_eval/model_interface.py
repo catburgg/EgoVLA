@@ -451,50 +451,50 @@ class WAMInterface(ModelInterface):
 
         return left_ee_pose, right_ee_pose, left_mano_hand, right_mano_hand, left_eef_in_cam, right_eef_in_cam, pred_3d
 
-    def mano_post_process(self, left_mano_hand, right_mano_hand):
-        left_denormed_dof = denorm_hand_dof(
-            left_mano_hand
-        ).float()
-        left_denormed_dof[..., 6:] = 0
+    # def mano_post_process(self, left_mano_hand, right_mano_hand):
+    #     left_denormed_dof = denorm_hand_dof(
+    #         left_mano_hand
+    #     ).float()
+    #     left_denormed_dof[..., 6:] = 0
 
-        right_denormed_dof = denorm_hand_dof(
-            right_mano_hand
-        ).float()
-        right_denormed_dof[..., 6:] = 0
+    #     right_denormed_dof = denorm_hand_dof(
+    #         right_mano_hand
+    #     ).float()
+    #     right_denormed_dof[..., 6:] = 0
 
-        left_hand3d_kps_forretarget = mano_forward_retarget(
-            left_denormed_dof,
-            is_right=False
-        ).detach()
-        left_hand3d_kps_forretarget = left_hand3d_kps_forretarget[:, mano_to_inspire_mapping][:, 1:]
+    #     left_hand3d_kps_forretarget = mano_forward_retarget(
+    #         left_denormed_dof,
+    #         is_right=False
+    #     ).detach()
+    #     left_hand3d_kps_forretarget = left_hand3d_kps_forretarget[:, mano_to_inspire_mapping][:, 1:]
 
-        right_hand3d_kps_forretarget = mano_forward_retarget(
-            right_denormed_dof,
-            is_right=True
-        ).detach()
-        right_hand3d_kps_forretarget = right_hand3d_kps_forretarget[:, mano_to_inspire_mapping][:, 1:]
+    #     right_hand3d_kps_forretarget = mano_forward_retarget(
+    #         right_denormed_dof,
+    #         is_right=True
+    #     ).detach()
+    #     right_hand3d_kps_forretarget = right_hand3d_kps_forretarget[:, mano_to_inspire_mapping][:, 1:]
         
-        hand_dof = infer(
-            self.hand_actuation_net, 
-            left_hand3d_kps_forretarget.reshape(-1, 15),
-            right_hand3d_kps_forretarget.reshape(-1, 15)
-            )
-        left_qpos_multi_step = hand_dof[:, :12]
-        right_qpos_multi_step = hand_dof[:, 12:]
-        return left_qpos_multi_step, right_qpos_multi_step
+    #     hand_dof = infer(
+    #         self.hand_actuation_net, 
+    #         left_hand3d_kps_forretarget.reshape(-1, 15),
+    #         right_hand3d_kps_forretarget.reshape(-1, 15)
+    #         )
+    #     left_qpos_multi_step = hand_dof[:, :12]
+    #     right_qpos_multi_step = hand_dof[:, 12:]
+    #     return left_qpos_multi_step, right_qpos_multi_step
     
-    def repeat_smooth_action(self, action, right_ee_pose, left_qpos_multi_step, right_qpos_multi_step, future_index):
-        self.action_hist_left_arm.append(repeat_action(action, future_index))
-        self.action_hist_right_arm.append(repeat_action(right_ee_pose, self.future_index))
-        self.action_hist_left_hand.append(repeat_action(left_qpos_multi_step, self.future_index))
-        self.action_hist_right_hand.append(repeat_action(right_qpos_multi_step, self.future_index))
+    # def repeat_smooth_action(self, action, right_ee_pose, left_qpos_multi_step, right_qpos_multi_step, future_index):
+    #     self.action_hist_left_arm.append(repeat_action(action, future_index))
+    #     self.action_hist_right_arm.append(repeat_action(right_ee_pose, self.future_index))
+    #     self.action_hist_left_hand.append(repeat_action(left_qpos_multi_step, self.future_index))
+    #     self.action_hist_right_hand.append(repeat_action(right_qpos_multi_step, self.future_index))
         
-        # Smooth actions
-        smoothed_left_ee_pose = smooth_action(self.hist_len, self.smooth_weight, self.action_hist_left_arm)
-        smoothed_right_ee_pose = smooth_action(self.hist_len, self.smooth_weight, self.action_hist_right_arm)
-        smoothed_left_qpos = smooth_action(self.hist_len, self.hand_smooth_weight, self.action_hist_left_hand)
-        smoothed_right_qpos = smooth_action(self.hist_len, self.hand_smooth_weight, self.action_hist_right_hand)
-        return smoothed_left_ee_pose, smoothed_right_ee_pose, smoothed_left_qpos, smoothed_right_qpos
+    #     # Smooth actions
+    #     smoothed_left_ee_pose = smooth_action(self.hist_len, self.smooth_weight, self.action_hist_left_arm)
+    #     smoothed_right_ee_pose = smooth_action(self.hist_len, self.smooth_weight, self.action_hist_right_arm)
+    #     smoothed_left_qpos = smooth_action(self.hist_len, self.hand_smooth_weight, self.action_hist_left_hand)
+    #     smoothed_right_qpos = smooth_action(self.hist_len, self.hand_smooth_weight, self.action_hist_right_hand)
+    #     return smoothed_left_ee_pose, smoothed_right_ee_pose, smoothed_left_qpos, smoothed_right_qpos
     
     def infer(self, rgb_obs, left_finger_tip, right_finger_tip, 
               left_ee_pose, right_ee_pose, qpos, cam_intrinsics,
@@ -560,9 +560,9 @@ class WAMInterface(ModelInterface):
         left_ee_pose, right_ee_pose, left_mano_hand, right_mano_hand, \
             left_eef_in_cam, right_eef_in_cam, pred_3d = self.action_post_process(action_dict, left_ee_pose, right_ee_pose, cam_extrinsics)    
         
-        left_qpos_multi_step, right_qpos_multi_step = self.mano_post_process(left_mano_hand, right_mano_hand)
+        # left_qpos_multi_step, right_qpos_multi_step = self.mano_post_process(left_mano_hand, right_mano_hand)
 
-        smoothed_left_ee_pose, smoothed_right_ee_pose, smoothed_left_qpos, smoothed_right_qpos = self.repeat_smooth_action(left_ee_pose, right_ee_pose, left_qpos_multi_step, right_qpos_multi_step, future_index)
+        # smoothed_left_ee_pose, smoothed_right_ee_pose, smoothed_left_qpos, smoothed_right_qpos = self.repeat_smooth_action(left_ee_pose, right_ee_pose, left_qpos_multi_step, right_qpos_multi_step, future_index)
         
         return {
             "action": {
