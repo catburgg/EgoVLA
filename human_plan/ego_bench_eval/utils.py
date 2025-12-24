@@ -29,7 +29,7 @@ from human_plan.dataset_preprocessing.otv_isaaclab.utils import (
 TASK_MAX_HORIZON = {
   "Humanoid-Push-Box-v0": 400,
   "Humanoid-Open-Drawer-v0": 400,
-  "Humanoid-Close-Drawer-v0": 400,
+  "Humanoid-Close-Drawer-v0": 150,
   "Humanoid-Flip-Mug-v0": 400,
   "Humanoid-Pour-Balls-v0": 400,
 

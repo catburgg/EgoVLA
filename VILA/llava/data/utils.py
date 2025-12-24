@@ -60,12 +60,6 @@ def denorm_hand_dof(hand_dof):
   mano_per_dim_min_device = mano_per_dim_min.to(device)
   return hand_dof * mano_range_device + mano_per_dim_min_device
 
-def norm_hand_dof(hand_dof):
-  return (hand_dof - mano_per_dim_min) / mano_range
-
-def denorm_hand_dof(hand_dof):
-  return hand_dof * mano_range + mano_per_dim_min
-
 
 class VILAEncodedVideo(EncodedVideo):
     @classmethod

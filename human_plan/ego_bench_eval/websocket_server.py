@@ -13,7 +13,7 @@ from transformers import HfArgumentParser
 from human_plan.vila_train.args import (
     VLATrainingArguments, VLAModelArguments, VLADataArguments
 )
-from human_plan.ego_bench_eval.model_interface import ModelInterface, EgoVLAInterface
+from human_plan.ego_bench_eval.model_interface import ModelInterface, EgoVLAInterface, WAMInterface
 
 
 class WebSocketServer:
@@ -67,7 +67,7 @@ async def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--model_path", type=str, required=True)
     parser.add_argument("--port", type=int, default=8765)
-    parser.add_argument("--host", type=str, default="localhost")
+    parser.add_argument("--host", type=str, default="127.0.0.1")
     
     hf_parser = HfArgumentParser((VLAModelArguments, VLADataArguments, VLATrainingArguments))
     args, remaining_args = parser.parse_known_args()
@@ -76,6 +76,8 @@ async def main():
     
     print("Loading model...")
     interface = EgoVLAInterface.setup(args.model_path, model_args, data_args, training_args)
+    # config_path = "/home/asus/project/EgoVLA_Release/ckpts/gr00t/config.yaml"
+    # interface = WAMInterface.setup(config_path, args.model_path, model_args, data_args, training_args)
     print("Model loaded")
     
     server = WebSocketServer(interface)

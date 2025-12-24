@@ -152,6 +152,8 @@ dmypy.json
 # Cython debug symbols
 cython_debug/
 
+mano_v1_2/
+
 # PyCharm
 #  JetBrains specific template is maintained in a separate JetBrains.gitignore that can
 #  be found at https://github.com/github/gitignore/blob/main/Global/JetBrains.gitignore
@@ -161,11 +163,13 @@ cython_debug/
 
 wandb
 playground
+playground_clean_eval/
 scripts
 core.*
 
 pre_processing
 
 checkpoints
+ckpts/
 
 .vscode

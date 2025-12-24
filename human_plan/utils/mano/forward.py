@@ -54,7 +54,8 @@ def mano_forward(
 
 def mano_forward_retarget(
   pca_components,
-  is_right
+  is_right,
+  return_intermediate=False
 ):
   mano_model = mano_right if is_right else mano_left
   # mano_model.to(hand_label_component.device)
@@ -101,6 +102,10 @@ def mano_forward_retarget(
   joints = joints[:, mano_joint_mapping]
   joints = joints - joints[:, 0:1, :]
 
+  # Save joints before matrix multiplication (joint0)
+  if return_intermediate:
+    joints_before = joints.clone()
+
   mano_retarget_rot = RIGHT_RETARGET_MANO_TRANSFORMATION if is_right else \
     LEFT_RETARGET_MANO_TRANSFORMATION
   mano_retarget_rot = mano_retarget_rot.to(pca_components.device)
@@ -111,7 +116,12 @@ def mano_forward_retarget(
 
   joints = joints @ mano_retarget_rot @ retarget_axis_transformation
 
-  return joints.squeeze()  # We only need the 21 main joints
+  if return_intermediate:
+    # Save joints after matrix multiplication (joint1)
+    joints_after = joints.clone()
+    return joints.squeeze(), joints_before, joints_after
+  else:
+    return joints.squeeze()  # We only need the 21 main joints
 
 
 def mano_forward_retarget_isaaclab(

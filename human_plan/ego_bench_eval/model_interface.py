@@ -7,16 +7,17 @@ from collections import deque
 from omegaconf import OmegaConf
 from PIL import Image
 from transformers import HfArgumentParser
+from scipy.spatial.transform import Rotation as R
 # from llava.data.utils import (
 #   norm_hand_dof,
 #   denorm_hand_dof
 # )
 
-from starVLA.model.framework.base_framework import baseframework
-from starVLA.model.framework import build_framework
-from starVLA.dataloader.gr00t_lerobot.datasets import build_vlm_inputs, build_Qwen3_inputs, build_florence_inputs, get_processor
-from starVLA.dataloader.lerobot_datasets import get_vla_dataset, collate_fn, collate_fn_Qwen3
-from starVLA.utils.rotation_convert import delta2abs
+# from starVLA.model.framework.base_framework import baseframework
+# from starVLA.model.framework import build_framework
+# from starVLA.dataloader.gr00t_lerobot.datasets import build_vlm_inputs, build_Qwen3_inputs, build_florence_inputs, get_processor
+# from starVLA.dataloader.lerobot_datasets import get_vla_dataset, collate_fn, collate_fn_Qwen3
+# from starVLA.utils.rotation_convert import delta2abs, batched_rpy_to_R
 
 from human_plan.utils.mano.forward import (
    mano_forward_retarget
@@ -351,6 +352,7 @@ class WAMInterface(ModelInterface):
         # Note: For WAM, we may not have state, so we create a minimal data point
         data_point = {
             "image": images,
+            "embodiment_id": 20,
             "vlm_inputs": vlm_inputs,
         }
         
@@ -379,8 +381,8 @@ class WAMInterface(ModelInterface):
         
         # Convert to numpy and format output similar to EgoVLAInterface
         # Extract first step action for return
-        curr_left_ee_pose = left_ee_pose
-        curr_right_ee_pose = right_ee_pose
+        curr_left_ee_pose = left_ee_pose[0]
+        curr_right_ee_pose = right_ee_pose[0]
         
         # Try to extract left and right eef poses, predict eef pose is in world frame
         left_pos = unnormalized_actions["action.left_eef_position"]
@@ -389,11 +391,7 @@ class WAMInterface(ModelInterface):
             left_pos = left_pos.cpu().numpy()
         if isinstance(left_rot, torch.Tensor):
             left_rot = left_rot.cpu().numpy()
-        if isinstance(left_pos, np.ndarray) and len(left_pos.shape) > 1:
-            left_pos = left_pos[0]
-        if isinstance(left_rot, np.ndarray) and len(left_rot.shape) > 1:
-            left_rot = left_rot[0]
-        left_delta_ee_pose = np.concatenate([left_pos, left_rot])
+        left_delta_ee_pose = np.concatenate([left_pos, left_rot], axis=1)
     
         right_pos = unnormalized_actions["action.right_eef_position"]
         right_rot = unnormalized_actions["action.right_eef_rotation"]
@@ -401,21 +399,39 @@ class WAMInterface(ModelInterface):
             right_pos = right_pos.cpu().numpy()
         if isinstance(right_rot, torch.Tensor):
             right_rot = right_rot.cpu().numpy()
-        if isinstance(right_pos, np.ndarray) and len(right_pos.shape) > 1:
-            right_pos = right_pos[0]
-        if isinstance(right_rot, np.ndarray) and len(right_rot.shape) > 1:
-            right_rot = right_rot[0]
-        right_delta_ee_pose = np.concatenate([right_pos, right_rot])
+        right_delta_ee_pose = np.concatenate([right_pos, right_rot], axis=1)
         # delta eef pose to abs eef pose in world frame
         left_ee_pose = delta2abs(left_delta_ee_pose, curr_left_ee_pose)[1:]
         right_ee_pose = delta2abs(right_delta_ee_pose, curr_right_ee_pose)[1:]
 
+        # quatenion
+        left_rmatrix = batched_rpy_to_R(left_ee_pose[:, 3:])
+        right_rmatrix = batched_rpy_to_R(right_ee_pose[:, 3:])
+        left_rot_quat = R.from_matrix(left_rmatrix).as_quat()
+        right_rot_quat = R.from_matrix(right_rmatrix).as_quat()
+        left_rot_wxyz = np.concatenate([
+                        left_rot_quat[..., 3:4], left_rot_quat[..., :3],
+                    ], axis=-1)
+        right_rot_wxyz = np.concatenate([
+                        right_rot_quat[..., 3:4], right_rot_quat[..., :3],
+                    ], axis=-1)
+        left_ee_pose = np.concatenate([left_ee_pose[:, :3], left_rot_wxyz], axis=1)
+        right_ee_pose = np.concatenate([right_ee_pose[:, :3], right_rot_wxyz], axis=1)
+
         # world frame eef pose to cam frame eef pose
         if cam_extrinsics is not None:
             inv_cam_extrinsics = np.linalg.inv(cam_extrinsics)
-            left_eef_in_cam = inv_cam_extrinsics @ left_ee_pose
-            right_eef_in_cam = inv_cam_extrinsics @ right_ee_pose
-            pred_3d = np.concatenate([left_eef_in_cam, right_eef_in_cam], axis=0).transpose(1, 0, 2)
+            left_ee_in_world = np.eye(4)[np.newaxis].repeat(left_ee_pose.shape[0], axis=0)
+            right_ee_in_world = np.eye(4)[np.newaxis].repeat(right_ee_pose.shape[0], axis=0)
+            left_ee_in_world[:, :3, 3] = left_ee_pose[:, :3]
+            left_ee_in_world[:, :3, :3] = left_rmatrix
+            right_ee_in_world[:, :3, 3] = right_ee_pose[:, :3]
+            right_ee_in_world[:, :3, :3] = right_rmatrix
+            left_eef_in_cam = inv_cam_extrinsics @ left_ee_in_world
+            right_eef_in_cam = inv_cam_extrinsics @ right_ee_in_world
+            left_eef_trans_in_cam = left_eef_in_cam[:, :3, 3]
+            right_eef_trans_in_cam = right_eef_in_cam[:, :3, 3]
+            pred_3d = np.concatenate([left_eef_trans_in_cam, right_eef_trans_in_cam], axis=0).transpose(1, 0, 2)
         else:
             left_eef_in_cam = None
             right_eef_in_cam = None
@@ -464,7 +480,14 @@ class WAMInterface(ModelInterface):
         normalized_actions = torch.from_numpy(action_output["normalized_actions"][0])  # (action_horizon, action_dim)
         
         # Get action keys from config
-        modality_keys = self.dataset.modality_configs.action_keys
+        modality_keys = [
+            "action.left_eef_position",
+            "action.left_eef_rotation",
+            "action.right_eef_position",
+            "action.right_eef_rotation",
+            "action.left_mano_hand_param",
+            "action.right_mano_hand_param",
+            ]
         
         # Unapply transforms to get unnormalized actions
         # Build action dict for unapply
@@ -474,7 +497,7 @@ class WAMInterface(ModelInterface):
             if key.startswith("action."):
                 subkey = key.replace("action.", "")
                 # Get dimension from metadata
-                if hasattr(self.dataset.metadata.modalities.action, subkey):
+                if subkey in self.dataset.metadata.modalities.action.keys():
                     action_dim = self.dataset.metadata.modalities.action[subkey].shape[0]
                 else:
                     # Fallback: assume common dimensions
@@ -491,7 +514,6 @@ class WAMInterface(ModelInterface):
                 
                 action_dict[key] = normalized_actions[:, action_idx:action_idx+action_dim]
                 action_idx += action_dim
-        
         left_ee_pose, right_ee_pose, left_mano_hand, right_mano_hand, \
             left_eef_in_cam, right_eef_in_cam, pred_3d = self.action_post_process(action_dict, left_ee_pose, right_ee_pose, cam_extrinsics)
         
@@ -516,9 +538,8 @@ class WAMInterface(ModelInterface):
         }
 
 if __name__ == "__main__":
-    base_path = "/mnt/project/world_model/checkpoints/gr00t_scratch_egovla_DiT-XL"
-    config_path = f"{base_path}/config.yaml"
-    model_path = f"{base_path}/checkpoints/steps_35000/pytorch_model.pt"
+    config_path = f"/home/asus/project/EgoVLA_Release/ckpts/gr00t/config.yaml"
+    model_path = f"/home/asus/project/EgoVLA_Release/ckpts/gr00t/pytorch_model.pt"
     hf_parser = HfArgumentParser((VLAModelArguments, VLADataArguments, VLATrainingArguments))
     model_args, data_args, training_args = hf_parser.parse_args_into_dataclasses()
     wam = WAMInterface.setup(config_path, model_path, model_args, data_args, training_args)

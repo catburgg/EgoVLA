@@ -4,7 +4,7 @@
 
 MODEL_PATH=${1:-$(find checkpoints/ego_vla_checkpoint -type d -name "ckpt-*" -print -quit)}
 PORT=${2:-8765}
-HOST=${3:-localhost}
+HOST=${3:-127.0.0.1}  # Use 0.0.0.0 to allow external connections
 
 # Source environment if needed
 # source /home/rchal97/code/clean_egovla/isaacsim/setup_conda_env.sh

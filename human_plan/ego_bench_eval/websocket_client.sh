@@ -49,7 +49,7 @@ python human_plan/ego_bench_eval/websocket_client.py \
     --bf16 True \
     --group_by_modality_length False \
     --future_index 1 \
-    --predict_future_step 30 \
+    --predict_future_step 16 \
     --max_action 1 \
     --min_action 0 \
     --add_his_obs_step 5 \
