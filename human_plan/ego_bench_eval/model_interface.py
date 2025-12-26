@@ -1,12 +1,15 @@
 import base64
 from operator import le
+from turtle import left
 import numpy as np
 import cv2
 import torch
 from collections import deque
 from omegaconf import OmegaConf
 from PIL import Image
+import pandas as pd
 from transformers import HfArgumentParser
+from scipy.spatial.transform import Rotation as R
 # from llava.data.utils import (
 #   norm_hand_dof,
 #   denorm_hand_dof
@@ -16,31 +19,80 @@ from starVLA.model.framework.base_framework import baseframework
 from starVLA.model.framework import build_framework
 from starVLA.dataloader.gr00t_lerobot.datasets import build_vlm_inputs, build_Qwen3_inputs, build_florence_inputs, get_processor
 from starVLA.dataloader.lerobot_datasets import get_vla_dataset, collate_fn, collate_fn_Qwen3
-from starVLA.utils.rotation_convert import delta2abs
+from starVLA.utils.rotation_convert import delta2abs, batched_rpy_to_R, batched_R_to_rpy
 
-from human_plan.utils.mano.forward import (
-   mano_forward_retarget
-)
+# from human_plan.utils.mano.forward import (
+#    mano_forward_retarget
+# )
 # from human_plan.vila_eval.utils.load_model import load_model_eval
 # from human_plan.ego_bench_eval.utils import (
 #     process_proprio_input,
 #     process_input,
-#     ik_eval_single_step,
+#     # ik_eval_single_step,
+#     model_infer,
 #     get_language_instruction,
 #     smooth_action,
-#     repeat_action
+#     repeat_action,
+#     hand_actuation_net
 # )
 # from human_plan.dataset_preprocessing.utils.mano_utils import (
 #   mano_to_inspire_mapping
 # )
-# from human_plan.utils.nn_retarget import (
-#     HandActuationNet,
-#     infer,
+from human_plan.utils.nn_retarget import (
+    HandActuationNet,
+)
+# from llava.data.utils import (
+#   denorm_hand_dof
 # )
 from human_plan.vila_train.args import (
     VLATrainingArguments, VLAModelArguments, VLADataArguments
 )
+from human_plan.ego_bench_eval.utils_model_interface import (
+    obtain_qpos_from_mano_keypoints,
+)
+CAM_AXIS_TRANSFORM = np.array([
+    [0, -1, 0, 0],
+    [0, 0, -1, 0],
+    [1, 0, 0, 0],
+    [0, 0, 0, 1]
+])
+def get_isaac_lab_cam_frame_change_mat():
+  # Isaac Lab Convention WXYZ
+  cam_quat = (0.66446, 0.24184, -0.24184, -0.664464)
+  cam_quat_xyzw = (0.24184, -0.24184, -0.664464, 0.66446)
+  cam_rotmat = R.from_quat(cam_quat_xyzw)
+  cam_rotmat = cam_rotmat.as_matrix()
 
+  gt_cam_quat = (0.9063077870366499, 0.0, 0.42261826174069944, 0.0)
+  gt_cam_quat_xyzw = (0.0, 0.42261826174069944, 0.0, 0.9063077870366499, )
+  gt_rotmat = R.from_quat(gt_cam_quat_xyzw)
+  gt_rotmat = gt_rotmat.as_matrix()
+
+  # relative_rotmat = np.eye(4)
+  relative_rotmat = gt_rotmat @ np.linalg.inv(cam_rotmat)
+  
+  return relative_rotmat
+
+ISAAC_LAB_CAMERA_FRAME_CHANGE = get_isaac_lab_cam_frame_change_mat()
+
+main_cam_trans = np.array([0.09, 0.0, 1.7])
+main_cam_quat_xyzw = (0.24184, -0.24184, -0.664464, 0.66446)
+# main_cam_quat = (0.9063077870366499, 0.0, 0.42261826174069944, 0.0)
+# main_cam_quat_xyzw = (0.0, 0.42261826174069944, 0.0, 0.9063077870366499, )
+main_cam_rotmat = R.from_quat(main_cam_quat_xyzw)
+main_cam_rotmat = main_cam_rotmat.as_matrix()
+
+main_cam_transformation = np.eye(4)
+main_cam_transformation[:3, :3] = ISAAC_LAB_CAMERA_FRAME_CHANGE @ main_cam_rotmat
+main_cam_transformation[:3, -1] = main_cam_trans
+
+def cam_frame_poses_to_world_frame(poses):
+  poses = main_cam_transformation @ np.linalg.inv(CAM_AXIS_TRANSFORM) @ poses.reshape(-1, 4, 4)
+  return poses
+EEF_OFFSET = {
+            "left_wrist": np.array([[0,-1,0,0],[-1,0,0,0],[0,0,-1,0],[0,0,0,1]]),
+            "right_wrist": np.array([[0,-1,0,0],[-1,0,0,0],[0,0,-1,0],[0,0,0,1]])
+        }
 LANGUAGE_MAPPING = {
   "Pour-Balls": "pour balls in cup into bowl",
   "Pick-Place-Safe-Drawer": "Pick up object, place it in drawer and close drawer",
@@ -74,6 +126,47 @@ LANGUAGE_MAPPING = {
 IMG_MEAN = [0.485, 0.456, 0.406]
 MANO_PARAMS_LENGTH = 15
 
+def to_pose(eef):
+    eef_pose = np.eye(4)[np.newaxis].repeat(eef.shape[0], axis=0)
+    eef_position = eef[:, :3]
+    eef_rotation = eef[:, 3:]
+    eef_rotation = batched_rpy_to_R(eef_rotation)
+    eef_pose[:, :3, 3] = eef_position
+    eef_pose[:, :3, :3] = eef_rotation
+    return eef_pose
+    
+
+mano_per_dim_min = [
+  -1,
+  1.5,
+  -2,
+  -3,
+  -1.5,
+  -1
+]
+mano_per_dim_min = np.concatenate([
+  np.array(mano_per_dim_min),
+  -4 * np.ones(9),
+])
+mano_per_dim_max = [
+  2.2,
+  3.5,
+  1,
+  0.5,
+  4,
+  5
+]
+mano_per_dim_max = np.concatenate([
+  np.array(mano_per_dim_max),
+  4 * np.ones(9),
+])
+mano_range = mano_per_dim_max - mano_per_dim_min
+
+def norm_hand_dof(hand_dof):
+  mano_per_dim_min_device = mano_per_dim_min
+  mano_range_device = mano_range
+  return (hand_dof - mano_per_dim_min_device) / mano_range_device
+
 def get_language_instruction(task):
   task_name = task[9:-3]
   return LANGUAGE_MAPPING[task_name]
@@ -90,6 +183,17 @@ def expand2square(pil_img, background_color):
         result = Image.new(pil_img.mode, (height, height), background_color)
         result.paste(pil_img, ((height - width) // 2, 0))
         return result
+
+def pad_to_length(arr: np.ndarray, target_len: int) -> np.ndarray:
+    current_len = arr.shape[0]
+    if current_len >= target_len:
+        return arr[:target_len]  
+    else:
+        # 计算需要 padding 的数量
+        pad_width = target_len - current_len
+        return np.pad(arr, pad_width=((0, pad_width), (0, 0)), mode='edge')
+
+
 
 class ModelInterface:
     """Base interface for model inference and data processing"""
@@ -159,20 +263,11 @@ class EgoVLAInterface(ModelInterface):
         self.data_args = data_args
         self.training_args = training_args
         self.data_args.sep_query_token = self.model_args.sep_query_token
-        self.smooth_weight = model_args.smooth_weight
-        self.hand_smooth_weight = model_args.hand_smooth_weight
-        self.hist_len = data_args.predict_future_step * data_args.future_index
-        self.future_index = data_args.future_index
-        
         self._init_history_buffers()
     
     def _init_history_buffers(self):
         """Initialize history buffers for images"""
         self.rgb_obs_hist = deque(maxlen=120)  # Image history
-        self.action_hist_left_arm = deque(maxlen=self.hist_len)
-        self.action_hist_right_arm = deque(maxlen=self.hist_len)
-        self.action_hist_left_hand = deque(maxlen=self.hist_len)
-        self.action_hist_right_hand = deque(maxlen=self.hist_len)
     
     def reset_history(self, rgb_obs=None):
         """Reset all history buffers and optionally initialize with an observation
@@ -197,7 +292,7 @@ class EgoVLAInterface(ModelInterface):
               left_ee_pose, right_ee_pose, qpos, cam_intrinsics,
               language_instruction=None, task_name=None, 
               input_hand_dof=None, raw_width=1280, raw_height=720):
-        """Perform model inference with internal history management and action smoothing
+        """Perform model inference
         
         Args:
             rgb_obs: Single RGB image (numpy array), will be resized and added to history
@@ -244,37 +339,28 @@ class EgoVLAInterface(ModelInterface):
 
         # Model inference
         with torch.inference_mode():
-            action_dict = ik_eval_single_step(raw_data_dict, self.model, self.tokenizer)
+            left_ee_pose, right_ee_pose, left_mano_hand, right_mano_hand, \
+                left_ee_trans_cam, right_ee_trans_cam, pred_3d = model_infer(
+                    raw_data_dict, self.model, self.tokenizer
+                )
         
-        # Extract raw actions
-        left_ee_pose = self.tensor_to_numpy(action_dict["left_ee_pose"])
-        right_ee_pose = self.tensor_to_numpy(action_dict["right_ee_pose"])
-        left_qpos_multi_step = self.tensor_to_numpy(action_dict["left_qpos_multi_step"])
-        right_qpos_multi_step = self.tensor_to_numpy(action_dict["right_qpos_multi_step"])
-        
-        # Apply repeat_action and add to history
-        self.action_hist_left_arm.append(repeat_action(left_ee_pose, self.future_index))
-        self.action_hist_right_arm.append(repeat_action(right_ee_pose, self.future_index))
-        self.action_hist_left_hand.append(repeat_action(left_qpos_multi_step, self.future_index))
-        self.action_hist_right_hand.append(repeat_action(right_qpos_multi_step, self.future_index))
-        
-        # Smooth actions
-        smoothed_left_ee_pose = smooth_action(self.hist_len, self.smooth_weight, self.action_hist_left_arm)
-        smoothed_right_ee_pose = smooth_action(self.hist_len, self.smooth_weight, self.action_hist_right_arm)
-        smoothed_left_qpos = smooth_action(self.hist_len, self.hand_smooth_weight, self.action_hist_left_hand)
-        smoothed_right_qpos = smooth_action(self.hist_len, self.hand_smooth_weight, self.action_hist_right_hand)
+        # Convert to numpy
+        left_ee_pose = self.tensor_to_numpy(left_ee_pose)
+        right_ee_pose = self.tensor_to_numpy(right_ee_pose)
+        left_mano_hand = self.tensor_to_numpy(left_mano_hand)
+        right_mano_hand = self.tensor_to_numpy(right_mano_hand)
         
         return {
             "action": {
-                "left_ee_pose": smoothed_left_ee_pose.tolist(),
-                "right_ee_pose": smoothed_right_ee_pose.tolist(),
-                "left_qpos_multi_step": smoothed_left_qpos.tolist(),
-                "right_qpos_multi_step": smoothed_right_qpos.tolist(),
+                "left_ee_pose": left_ee_pose.tolist(),
+                "right_ee_pose": right_ee_pose.tolist(),
+                "left_mano_hand": left_mano_hand.tolist(),
+                "right_mano_hand": right_mano_hand.tolist(),
             },
             "vis": {
-                "left_ee_trans_cam": self.tensor_to_numpy(action_dict["left_ee_trans_cam"]).tolist(),
-                "right_ee_trans_cam": self.tensor_to_numpy(action_dict["right_ee_trans_cam"]).tolist(),
-                "pred_3d": self.tensor_to_numpy(action_dict["pred_3d"]).tolist(),
+                "left_ee_trans_cam": self.tensor_to_numpy(left_ee_trans_cam).tolist(),
+                "right_ee_trans_cam": self.tensor_to_numpy(right_ee_trans_cam).tolist(),
+                "pred_3d": self.tensor_to_numpy(pred_3d).tolist(),
             }
         }
 
@@ -309,20 +395,12 @@ class WAMInterface(ModelInterface):
         self.data_args = data_args
         self.training_args = training_args
         self.data_args.sep_query_token = self.model_args.sep_query_token
-        self.smooth_weight = model_args.smooth_weight
-        self.hand_smooth_weight = model_args.hand_smooth_weight
-        self.hist_len = data_args.predict_future_step * data_args.future_index
-        self.future_index = data_args.future_index
         
         self._init_history_buffers()
     
     def _init_history_buffers(self):
-        """Initialize history buffers for images and actions"""
+        """Initialize history buffers for images"""
         self.rgb_obs_hist = deque(maxlen=120)  # Image history
-        self.action_hist_left_arm = deque(maxlen=self.hist_len)
-        self.action_hist_right_arm = deque(maxlen=self.hist_len)
-        self.action_hist_left_hand = deque(maxlen=self.hist_len)
-        self.action_hist_right_hand = deque(maxlen=self.hist_len)
     
     def reset_history(self, rgb_obs=None):
         """Reset all history buffers and optionally initialize with an observation
@@ -356,7 +434,7 @@ class WAMInterface(ModelInterface):
             if task_name is None:
                 raise ValueError("Either language_instruction or task_name must be provided")
             language_instruction = get_language_instruction(task_name)
-        
+
         # Build VLM inputs
         images = [image]
         if "Qwen2.5" in self.vlm_id:
@@ -372,6 +450,7 @@ class WAMInterface(ModelInterface):
         # Note: For WAM, we may not have state, so we create a minimal data point
         data_point = {
             "image": images,
+            "embodiment_id": 20,
             "vlm_inputs": vlm_inputs,
         }
         
@@ -395,26 +474,42 @@ class WAMInterface(ModelInterface):
         return batch
 
     def action_post_process(self, action_dict, left_ee_pose, right_ee_pose, cam_extrinsics=None):
+        # offset
+        left_wrist_offset = np.linalg.inv(EEF_OFFSET["left_wrist"])
+        right_wrist_offset = np.linalg.inv(EEF_OFFSET["right_wrist"])
+        main_cam_inv = np.linalg.inv(main_cam_transformation)
+
         # Unapply transforms
         unnormalized_actions = self.transforms.unapply(action_dict)
-        
         # Convert to numpy and format output similar to EgoVLAInterface
         # Extract first step action for return
-        curr_left_ee_pose = left_ee_pose
-        curr_right_ee_pose = right_ee_pose
+        # left_rot = np.concatenate([
+        #     left_ee_pose[:, 4:],
+        #     left_ee_pose[:, 3:4]
+        # ], axis=1)
+        # # print(rot.shape)
+        # left_rot = R.from_quat(left_rot) 
+        # curr_left_rpy = batched_R_to_rpy(left_rot.as_matrix())
+        # curr_left_ee_pose = np.concatenate([left_ee_pose[:, :3], curr_left_rpy], axis=1)[0]
+
+        # right_rot = np.concatenate([
+        #     right_ee_pose[:, 4:],
+        #     right_ee_pose[:, 3:4]
+        # ], axis=1)
+        # right_rot = R.from_quat(right_rot)
+        # curr_right_rpy = batched_R_to_rpy(right_rot.as_matrix())
+        # curr_right_ee_pose = np.concatenate([right_ee_pose[:, :3], curr_right_rpy], axis=1)[0]
         
-        # Try to extract left and right eef poses, predict eef pose is in world frame
+        # # Try to extract left and right eef poses, predict eef pose is in world frame
         left_pos = unnormalized_actions["action.left_eef_position"]
         left_rot = unnormalized_actions["action.left_eef_rotation"]
         if isinstance(left_pos, torch.Tensor):
             left_pos = left_pos.cpu().numpy()
         if isinstance(left_rot, torch.Tensor):
             left_rot = left_rot.cpu().numpy()
-        if isinstance(left_pos, np.ndarray) and len(left_pos.shape) > 1:
-            left_pos = left_pos[0]
-        if isinstance(left_rot, np.ndarray) and len(left_rot.shape) > 1:
-            left_rot = left_rot[0]
-        left_delta_ee_pose = np.concatenate([left_pos, left_rot])
+        left_delta_ee_pose = np.concatenate([left_pos, left_rot], axis=1)
+        left_delta_ee_pose = to_pose(left_delta_ee_pose) # (batch_size, 4, 4)
+        
     
         right_pos = unnormalized_actions["action.right_eef_position"]
         right_rot = unnormalized_actions["action.right_eef_rotation"]
@@ -422,21 +517,42 @@ class WAMInterface(ModelInterface):
             right_pos = right_pos.cpu().numpy()
         if isinstance(right_rot, torch.Tensor):
             right_rot = right_rot.cpu().numpy()
-        if isinstance(right_pos, np.ndarray) and len(right_pos.shape) > 1:
-            right_pos = right_pos[0]
-        if isinstance(right_rot, np.ndarray) and len(right_rot.shape) > 1:
-            right_rot = right_rot[0]
-        right_delta_ee_pose = np.concatenate([right_pos, right_rot])
-        # delta eef pose to abs eef pose in world frame
-        left_ee_pose = delta2abs(left_delta_ee_pose, curr_left_ee_pose)[1:]
-        right_ee_pose = delta2abs(right_delta_ee_pose, curr_right_ee_pose)[1:]
-
+        right_delta_ee_pose = np.concatenate([right_pos, right_rot], axis=1)
+        right_delta_ee_pose = to_pose(right_delta_ee_pose) # (batch_size, 4, 4)
+        # # delta eef pose to abs eef pose in world frame
+        # pred_left_ee_pose = delta2abs(left_delta_ee_pose, curr_left_ee_pose)[1:]
+        # pred_right_ee_pose = delta2abs(right_delta_ee_pose, curr_right_ee_pose)[1:]
+        pred_left_ee_pose = main_cam_inv @ left_delta_ee_pose @ left_wrist_offset
+        pred_right_ee_pose = main_cam_inv @ right_delta_ee_pose @ right_wrist_offset
+        pred_left_ee_pose = cam_frame_poses_to_world_frame(pred_left_ee_pose)
+        pred_right_ee_pose = cam_frame_poses_to_world_frame(pred_right_ee_pose)
+        # quatenion
+        left_rmatrix = pred_left_ee_pose[:, :3, :3]
+        right_rmatrix = pred_right_ee_pose[:, :3, :3]
+        left_rot_quat = R.from_matrix(left_rmatrix).as_quat()
+        right_rot_quat = R.from_matrix(right_rmatrix).as_quat()
+        left_rot_wxyz = np.concatenate([
+                        left_rot_quat[..., 3:4], left_rot_quat[..., :3],
+                    ], axis=-1)
+        right_rot_wxyz = np.concatenate([
+                        right_rot_quat[..., 3:4], right_rot_quat[..., :3],
+                    ], axis=-1)
+        pred_left_ee_pose = np.concatenate([pred_left_ee_pose[:, :3, 3], left_rot_wxyz], axis=1)
+        pred_right_ee_pose = np.concatenate([pred_right_ee_pose[:, :3, 3], right_rot_wxyz], axis=1)
         # world frame eef pose to cam frame eef pose
         if cam_extrinsics is not None:
             inv_cam_extrinsics = np.linalg.inv(cam_extrinsics)
-            left_eef_in_cam = inv_cam_extrinsics @ left_ee_pose
-            right_eef_in_cam = inv_cam_extrinsics @ right_ee_pose
-            pred_3d = np.concatenate([left_eef_in_cam, right_eef_in_cam], axis=0).transpose(1, 0, 2)
+            left_ee_in_world = np.eye(4)[np.newaxis].repeat(pred_left_ee_pose.shape[0], axis=0)
+            right_ee_in_world = np.eye(4)[np.newaxis].repeat(pred_right_ee_pose.shape[0], axis=0)
+            left_ee_in_world[:, :3, 3] = pred_left_ee_pose[:, :3]
+            left_ee_in_world[:, :3, :3] = left_rmatrix
+            right_ee_in_world[:, :3, 3] = pred_right_ee_pose[:, :3]
+            right_ee_in_world[:, :3, :3] = right_rmatrix
+            left_eef_in_cam = inv_cam_extrinsics @ left_ee_in_world
+            right_eef_in_cam = inv_cam_extrinsics @ right_ee_in_world
+            left_eef_trans_in_cam = left_eef_in_cam[:, :3, 3]
+            right_eef_trans_in_cam = right_eef_in_cam[:, :3, 3]
+            pred_3d = np.concatenate([left_eef_trans_in_cam, right_eef_trans_in_cam], axis=0).transpose(1, 0, 2)
         else:
             left_eef_in_cam = None
             right_eef_in_cam = None
@@ -444,66 +560,20 @@ class WAMInterface(ModelInterface):
 
         # mano params
         left_mano_hand = unnormalized_actions["action.left_mano_hand_param"]
-        right_mano_hand = unnormalized_actions["action.left_mano_hand_param"]
+        right_mano_hand = unnormalized_actions["action.right_mano_hand_param"]
         mano_dim = left_mano_hand.shape[1]
         left_mano_hand = np.pad(left_mano_hand, ((0, 0), (0, MANO_PARAMS_LENGTH - mano_dim)), mode="constant")
         right_mano_hand = np.pad(right_mano_hand, ((0, 0), (0, MANO_PARAMS_LENGTH - mano_dim)), mode="constant")
-
-        return left_ee_pose, right_ee_pose, left_mano_hand, right_mano_hand, left_eef_in_cam, right_eef_in_cam, pred_3d
-
-    # def mano_post_process(self, left_mano_hand, right_mano_hand):
-    #     left_denormed_dof = denorm_hand_dof(
-    #         left_mano_hand
-    #     ).float()
-    #     left_denormed_dof[..., 6:] = 0
-
-    #     right_denormed_dof = denorm_hand_dof(
-    #         right_mano_hand
-    #     ).float()
-    #     right_denormed_dof[..., 6:] = 0
-
-    #     left_hand3d_kps_forretarget = mano_forward_retarget(
-    #         left_denormed_dof,
-    #         is_right=False
-    #     ).detach()
-    #     left_hand3d_kps_forretarget = left_hand3d_kps_forretarget[:, mano_to_inspire_mapping][:, 1:]
-
-    #     right_hand3d_kps_forretarget = mano_forward_retarget(
-    #         right_denormed_dof,
-    #         is_right=True
-    #     ).detach()
-    #     right_hand3d_kps_forretarget = right_hand3d_kps_forretarget[:, mano_to_inspire_mapping][:, 1:]
-        
-    #     hand_dof = infer(
-    #         self.hand_actuation_net, 
-    #         left_hand3d_kps_forretarget.reshape(-1, 15),
-    #         right_hand3d_kps_forretarget.reshape(-1, 15)
-    #         )
-    #     left_qpos_multi_step = hand_dof[:, :12]
-    #     right_qpos_multi_step = hand_dof[:, 12:]
-    #     return left_qpos_multi_step, right_qpos_multi_step
-    
-    # def repeat_smooth_action(self, action, right_ee_pose, left_qpos_multi_step, right_qpos_multi_step, future_index):
-    #     self.action_hist_left_arm.append(repeat_action(action, future_index))
-    #     self.action_hist_right_arm.append(repeat_action(right_ee_pose, self.future_index))
-    #     self.action_hist_left_hand.append(repeat_action(left_qpos_multi_step, self.future_index))
-    #     self.action_hist_right_hand.append(repeat_action(right_qpos_multi_step, self.future_index))
-        
-    #     # Smooth actions
-    #     smoothed_left_ee_pose = smooth_action(self.hist_len, self.smooth_weight, self.action_hist_left_arm)
-    #     smoothed_right_ee_pose = smooth_action(self.hist_len, self.smooth_weight, self.action_hist_right_arm)
-    #     smoothed_left_qpos = smooth_action(self.hist_len, self.hand_smooth_weight, self.action_hist_left_hand)
-    #     smoothed_right_qpos = smooth_action(self.hist_len, self.hand_smooth_weight, self.action_hist_right_hand)
-    #     return smoothed_left_ee_pose, smoothed_right_ee_pose, smoothed_left_qpos, smoothed_right_qpos
+        return pred_left_ee_pose, pred_right_ee_pose, left_mano_hand, right_mano_hand, left_eef_in_cam, right_eef_in_cam, pred_3d
     
     def infer(self, rgb_obs, left_finger_tip, right_finger_tip, 
               left_ee_pose, right_ee_pose, qpos, cam_intrinsics,
               language_instruction=None, task_name=None, 
               input_hand_dof=None, raw_width=1280, raw_height=720, cam_extrinsics=None):
-        """Perform model inference with internal history management
+        """Perform model inference
         
         Args:
-            rgb_obs: Single RGB image (numpy array), will be resized and added to history
+            rgb_obs: Single RGB image (numpy      array), will be resized and added to history
             left_finger_tip: Left finger tip position
             right_finger_tip: Right finger tip position
             left_ee_pose: Left end-effector pose
@@ -515,6 +585,7 @@ class WAMInterface(ModelInterface):
             input_hand_dof: Optional input hand DOF flag
             raw_width: Image width
             raw_height: Image height
+            cam_extrinsics: Optional camera extrinsics matrix
             
         Returns:
             dict: Formatted response with 'action' and 'vis' keys
@@ -529,7 +600,14 @@ class WAMInterface(ModelInterface):
         normalized_actions = torch.from_numpy(action_output["normalized_actions"][0])  # (action_horizon, action_dim)
         
         # Get action keys from config
-        modality_keys = self.dataset.modality_configs.action_keys
+        modality_keys = [
+            "action.left_eef_position",
+            "action.left_eef_rotation",
+            "action.right_eef_position",
+            "action.right_eef_rotation",
+            "action.left_mano_hand_param",
+            "action.right_mano_hand_param",
+            ]
         
         # Unapply transforms to get unnormalized actions
         # Build action dict for unapply
@@ -539,42 +617,554 @@ class WAMInterface(ModelInterface):
             if key.startswith("action."):
                 subkey = key.replace("action.", "")
                 # Get dimension from metadata
-                if hasattr(self.dataset.metadata.modalities.action, subkey):
-                    action_dim = self.dataset.metadata.modalities.action[subkey].shape[0]
+                # if subkey in self.dataset.metadata.modalities.action.keys():
+                #     action_dim = self.dataset.metadata.modalities.action[subkey].shape[0]
+                # else:
+                # Fallback: assume common dimensions
+                if "position" in subkey:
+                    action_dim = 3
+                elif "rotation" in subkey:
+                    action_dim = 3  # or 6 for 6D rotation
+                elif "gripper" in subkey:
+                    action_dim = 1
+                elif "mano_hand_param" in subkey:
+                    action_dim = 6
                 else:
-                    # Fallback: assume common dimensions
-                    if "position" in subkey:
-                        action_dim = 3
-                    elif "rotation" in subkey:
-                        action_dim = 3  # or 6 for 6D rotation
-                    elif "gripper" in subkey:
-                        action_dim = 1
-                    elif "mano_hand_param" in subkey:
-                        action_dim = 6
-                    else:
-                        action_dim = 1
-                
+                    action_dim = 1
+                # import pdb; pdb.set_trace()
                 action_dict[key] = normalized_actions[:, action_idx:action_idx+action_dim]
                 action_idx += action_dim
+        pred_left_ee_pose, pred_right_ee_pose, left_mano_hand, right_mano_hand, \
+            left_eef_in_cam, right_eef_in_cam, pred_3d = self.action_post_process(action_dict, left_ee_pose, right_ee_pose, cam_extrinsics)
         
-        left_ee_pose, right_ee_pose, left_mano_hand, right_mano_hand, \
-            left_eef_in_cam, right_eef_in_cam, pred_3d = self.action_post_process(action_dict, left_ee_pose, right_ee_pose, cam_extrinsics)    
-        
-        # left_qpos_multi_step, right_qpos_multi_step = self.mano_post_process(left_mano_hand, right_mano_hand)
-
-        # smoothed_left_ee_pose, smoothed_right_ee_pose, smoothed_left_qpos, smoothed_right_qpos = self.repeat_smooth_action(left_ee_pose, right_ee_pose, left_qpos_multi_step, right_qpos_multi_step, future_index)
+        # Convert to numpy
+        pred_left_ee_pose = self.tensor_to_numpy(pred_left_ee_pose)
+        pred_right_ee_pose = self.tensor_to_numpy(pred_right_ee_pose)
+        left_mano_hand = self.tensor_to_numpy(left_mano_hand)
+        right_mano_hand = self.tensor_to_numpy(right_mano_hand)
         
         return {
             "action": {
-                "left_ee_pose": smoothed_left_ee_pose.tolist(),
-                "right_ee_pose": smoothed_right_ee_pose.tolist(),
-                "left_qpos_multi_step": smoothed_left_qpos.tolist(),
-                "right_qpos_multi_step": smoothed_right_qpos.tolist(),
+                "left_ee_pose": pred_left_ee_pose.tolist(),
+                "right_ee_pose": pred_right_ee_pose.tolist(),
+                "left_mano_hand": left_mano_hand.tolist(),
+                "right_mano_hand": right_mano_hand.tolist(),
             },
             "vis": {
-                "left_ee_trans_cam": left_eef_in_cam.tolist(),
-                "right_ee_trans_cam": right_eef_in_cam.tolist(),
-                "pred_3d": pred_3d.tolist(),
+                "left_ee_trans_cam": self.tensor_to_numpy(left_eef_in_cam).tolist() if left_eef_in_cam is not None else None,
+                "right_ee_trans_cam": self.tensor_to_numpy(right_eef_in_cam).tolist() if right_eef_in_cam is not None else None,
+                "pred_3d": self.tensor_to_numpy(pred_3d).tolist() if pred_3d is not None else None,
+            }
+        }
+
+class WAMKPInterface(ModelInterface):
+    """WAM mano keypoint inference implementation"""
+    
+    def __init__(self, model, cfg, model_args, data_args, training_args):
+
+        self.cfg = cfg
+        self.model = model.to("cuda")
+        self.model.eval()
+        
+        # Load dataset to get processor and transforms
+        dataset = get_vla_dataset(cfg.datasets.vla_data, model_id=cfg.framework.qwenvl.base_vlm)
+        self.dataset = dataset.datasets[0] if hasattr(dataset, 'datasets') else dataset
+        self.transforms = self.dataset.transforms
+        self.processor = dataset.processor
+        self.vlm_id = cfg.framework.qwenvl.base_vlm
+        
+        # Get CoT_prompt if available
+        self.CoT_prompt = getattr(self.dataset, 'CoT_prompt', None)
+
+        self.hand_actuation_net = HandActuationNet(
+            input_dim=30, output_dim=12 * 2
+        ) 
+        self.hand_actuation_net.load_state_dict(
+            torch.load("hand_actuation_net.pth")
+        )
+        self.hand_actuation_net.to("cuda")
+        
+        self.model_args = model_args
+        self.data_args = data_args
+        self.training_args = training_args
+        self.data_args.sep_query_token = self.model_args.sep_query_token
+        
+        self._init_history_buffers()
+    
+    def _init_history_buffers(self):
+        """Initialize history buffers for images"""
+        self.rgb_obs_hist = deque(maxlen=120)  # Image history
+    
+    def reset_history(self, rgb_obs=None):
+        """Reset all history buffers and optionally initialize with an observation
+        
+        Args:
+            rgb_obs: Optional initial RGB observation to add to history after reset
+        """
+        self._init_history_buffers()  
+        rgb_obs_resized = cv2.resize(rgb_obs, (224, 224))
+        self.rgb_obs_hist.append(rgb_obs_resized)
+    
+    @classmethod
+    def setup(cls, config_path: str, model_path, model_args, data_args, training_args):
+        """Create and initialize WAMInterface"""
+        cfg = OmegaConf.load(config_path)
+        cfg.evaluation.model_path = model_path
+        model: baseframework = build_framework(cfg)
+        model = model.from_pretrained(pretrained_checkpoint=cfg.evaluation.model_path)
+        return cls(model, cfg, model_args, data_args, training_args)
+    
+    def prepare_inputs(self, rgb_obs, language_instruction, task_name):
+        # Process and add image to history
+        background_color = tuple(int(x*255) for x in IMG_MEAN)
+        image = Image.fromarray(rgb_obs)
+        image = expand2square(image, background_color)
+        image = image.resize((224, 224))  # resize 224*224 to meet WAM training setup
+        self.rgb_obs_hist.append(np.array(image))
+        
+        # Get language instruction
+        if language_instruction is None:
+            if task_name is None:
+                raise ValueError("Either language_instruction or task_name must be provided")
+            language_instruction = get_language_instruction(task_name)
+
+        # Build VLM inputs
+        images = [image]
+        if "Qwen2.5" in self.vlm_id:
+            vlm_inputs = build_vlm_inputs(self.processor, images, language_instruction, CoT_prompt=self.CoT_prompt, solution=None)
+        elif "Florence" in self.vlm_id:
+            vlm_inputs = build_florence_inputs(self.processor, images, language_instruction)
+        elif "Qwen3" in self.vlm_id:
+            vlm_inputs = build_Qwen3_inputs(self.processor, images, language_instruction, CoT_prompt=self.CoT_prompt, solution=None)
+        else:
+            raise ValueError(f"Unsupported VLM ID: {self.vlm_id}")
+        
+        # Build data point similar to dataset format
+        # Note: For WAM, we may not have state, so we create a minimal data point
+        data_point = {
+            "image": images,
+            "embodiment_id": 20,
+            "vlm_inputs": vlm_inputs,
+        }
+        
+        # Add state if available in config
+        if hasattr(self.cfg.framework, 'action_model') and self.cfg.framework.action_model.state_dim is not None:
+            # Create dummy state if needed (you may need to construct actual state from inputs)
+            state_dim = self.cfg.framework.action_model.state_dim
+            # For now, create zeros - you may need to construct actual state from left_ee_pose, right_ee_pose, etc.
+            state = np.zeros((1, state_dim), dtype=np.float32)
+            data_point["state"] = state
+        # Build batch using appropriate collate_fn
+        if "Qwen3" in self.vlm_id:
+            batch = collate_fn_Qwen3([data_point], self.processor)
+        else:
+            batch = collate_fn([data_point], self.processor)
+        
+        # Move batch to cuda
+        for k, v in batch.items():
+            if isinstance(v, torch.Tensor):
+                batch[k] = v.to("cuda")
+        return batch
+
+    def action_post_process(self, action_dict, left_ee_pose, right_ee_pose, cam_extrinsics=None):
+        # offset
+        left_wrist_offset = np.linalg.inv(EEF_OFFSET["left_wrist"])
+        right_wrist_offset = np.linalg.inv(EEF_OFFSET["right_wrist"])
+        main_cam_inv = np.linalg.inv(main_cam_transformation)
+
+        # Unapply transforms
+        unnormalized_actions = self.transforms.unapply(action_dict)
+        # Convert to numpy and format output similar to EgoVLAInterface
+        # Extract first step action for return
+        # left_rot = np.concatenate([
+        #     left_ee_pose[:, 4:],
+        #     left_ee_pose[:, 3:4]
+        # ], axis=1)
+        # # print(rot.shape)
+        # left_rot = R.from_quat(left_rot) 
+        # curr_left_rpy = batched_R_to_rpy(left_rot.as_matrix())
+        # curr_left_ee_pose = np.concatenate([left_ee_pose[:, :3], curr_left_rpy], axis=1)[0]
+
+        # right_rot = np.concatenate([
+        #     right_ee_pose[:, 4:],
+        #     right_ee_pose[:, 3:4]
+        # ], axis=1)
+        # right_rot = R.from_quat(right_rot)
+        # curr_right_rpy = batched_R_to_rpy(right_rot.as_matrix())
+        # curr_right_ee_pose = np.concatenate([right_ee_pose[:, :3], curr_right_rpy], axis=1)[0]
+        
+        # # Try to extract left and right eef poses, predict eef pose is in world frame
+        left_pos = unnormalized_actions["action.left_eef_position"]
+        left_rot = unnormalized_actions["action.left_eef_rotation"]
+        if isinstance(left_pos, torch.Tensor):
+            left_pos = left_pos.cpu().numpy()
+        if isinstance(left_rot, torch.Tensor):
+            left_rot = left_rot.cpu().numpy()
+        left_delta_ee_pose = np.concatenate([left_pos, left_rot], axis=1)
+        left_delta_ee_pose = to_pose(left_delta_ee_pose) # (batch_size, 4, 4)
+        
+    
+        right_pos = unnormalized_actions["action.right_eef_position"]
+        right_rot = unnormalized_actions["action.right_eef_rotation"]
+        if isinstance(right_pos, torch.Tensor):
+            right_pos = right_pos.cpu().numpy()
+        if isinstance(right_rot, torch.Tensor):
+            right_rot = right_rot.cpu().numpy()
+        right_delta_ee_pose = np.concatenate([right_pos, right_rot], axis=1)
+        right_delta_ee_pose = to_pose(right_delta_ee_pose) # (batch_size, 4, 4)
+        # # delta eef pose to abs eef pose in world frame
+        # pred_left_ee_pose = delta2abs(left_delta_ee_pose, curr_left_ee_pose)[1:]
+        # pred_right_ee_pose = delta2abs(right_delta_ee_pose, curr_right_ee_pose)[1:]
+        pred_left_ee_pose = main_cam_inv @ left_delta_ee_pose @ left_wrist_offset
+        pred_right_ee_pose = main_cam_inv @ right_delta_ee_pose @ right_wrist_offset
+        pred_left_ee_pose = cam_frame_poses_to_world_frame(pred_left_ee_pose)
+        pred_right_ee_pose = cam_frame_poses_to_world_frame(pred_right_ee_pose)
+        # quatenion
+        left_rmatrix = pred_left_ee_pose[:, :3, :3]
+        right_rmatrix = pred_right_ee_pose[:, :3, :3]
+        left_rot_quat = R.from_matrix(left_rmatrix).as_quat()
+        right_rot_quat = R.from_matrix(right_rmatrix).as_quat()
+        left_rot_wxyz = np.concatenate([
+                        left_rot_quat[..., 3:4], left_rot_quat[..., :3],
+                    ], axis=-1)
+        right_rot_wxyz = np.concatenate([
+                        right_rot_quat[..., 3:4], right_rot_quat[..., :3],
+                    ], axis=-1)
+        pred_left_ee_pose = np.concatenate([pred_left_ee_pose[:, :3, 3], left_rot_wxyz], axis=1)
+        pred_right_ee_pose = np.concatenate([pred_right_ee_pose[:, :3, 3], right_rot_wxyz], axis=1)
+        # world frame eef pose to cam frame eef pose
+        if cam_extrinsics is not None:
+            inv_cam_extrinsics = np.linalg.inv(cam_extrinsics)
+            left_ee_in_world = np.eye(4)[np.newaxis].repeat(pred_left_ee_pose.shape[0], axis=0)
+            right_ee_in_world = np.eye(4)[np.newaxis].repeat(pred_right_ee_pose.shape[0], axis=0)
+            left_ee_in_world[:, :3, 3] = pred_left_ee_pose[:, :3]
+            left_ee_in_world[:, :3, :3] = left_rmatrix
+            right_ee_in_world[:, :3, 3] = pred_right_ee_pose[:, :3]
+            right_ee_in_world[:, :3, :3] = right_rmatrix
+            left_eef_in_cam = inv_cam_extrinsics @ left_ee_in_world
+            right_eef_in_cam = inv_cam_extrinsics @ right_ee_in_world
+            left_eef_trans_in_cam = left_eef_in_cam[:, :3, 3]
+            right_eef_trans_in_cam = right_eef_in_cam[:, :3, 3]
+            pred_3d = np.concatenate([left_eef_trans_in_cam, right_eef_trans_in_cam], axis=0).transpose(1, 0, 2)
+        else:
+            left_eef_in_cam = None
+            right_eef_in_cam = None
+            pred_3d = None
+
+        # mano params
+        left_mano_hand = unnormalized_actions["action.left_mano_hand"]
+        right_mano_hand = unnormalized_actions["action.right_mano_hand"]
+        return pred_left_ee_pose, pred_right_ee_pose, left_mano_hand, right_mano_hand, left_eef_in_cam, right_eef_in_cam, pred_3d
+    
+    def infer(self, rgb_obs, left_finger_tip, right_finger_tip, 
+              left_ee_pose, right_ee_pose, qpos, cam_intrinsics,
+              language_instruction=None, task_name=None, 
+              input_hand_dof=None, raw_width=1280, raw_height=720, cam_extrinsics=None):
+        """Perform model inference
+        
+        Args:
+            rgb_obs: Single RGB image (numpy      array), will be resized and added to history
+            left_finger_tip: Left finger tip position
+            right_finger_tip: Right finger tip position
+            left_ee_pose: Left end-effector pose
+            right_ee_pose: Right end-effector pose
+            qpos: Joint positions
+            cam_intrinsics: Camera intrinsics matrix
+            language_instruction: Optional language instruction
+            task_name: Optional task name
+            input_hand_dof: Optional input hand DOF flag
+            raw_width: Image width
+            raw_height: Image height
+            cam_extrinsics: Optional camera extrinsics matrix
+            
+        Returns:
+            dict: Formatted response with 'action' and 'vis' keys
+        """
+        
+        batch = self.prepare_inputs(rgb_obs, language_instruction, task_name)
+        
+        # Model inference
+        action_output = self.model.predict_action(batch)
+        
+        # Extract normalized actions
+        normalized_actions = torch.from_numpy(action_output["normalized_actions"][0])  # (action_horizon, action_dim)
+        
+        # Get action keys from config
+        modality_keys = [
+            "action.left_eef_position",
+            "action.left_eef_rotation",
+            "action.right_eef_position",
+            "action.right_eef_rotation",
+            "action.left_mano_hand_param",
+            "action.right_mano_hand_param",
+            ]
+        
+        # Unapply transforms to get unnormalized actions
+        # Build action dict for unapply
+        action_dict = {}
+        action_idx = 0
+        for key in modality_keys:
+            if key.startswith("action."):
+                subkey = key.replace("action.", "")
+                # Get dimension from metadata
+                # if subkey in self.dataset.metadata.modalities.action.keys():
+                #     action_dim = self.dataset.metadata.modalities.action[subkey].shape[0]
+                # else:
+                # Fallback: assume common dimensions
+                if "position" in subkey:
+                    action_dim = 3
+                elif "rotation" in subkey:
+                    action_dim = 3  # or 6 for 6D rotation
+                elif "gripper" in subkey:
+                    action_dim = 1
+                elif "mano_hand" in subkey:
+                    action_dim = 63
+                else:
+                    action_dim = 1
+                # import pdb; pdb.set_trace()
+                action_dict[key] = normalized_actions[:, action_idx:action_idx+action_dim]
+                action_idx += action_dim
+        pred_left_ee_pose, pred_right_ee_pose, left_mano_hand, right_mano_hand, \
+            left_eef_in_cam, right_eef_in_cam, pred_3d = self.action_post_process(action_dict, left_ee_pose, right_ee_pose, cam_extrinsics)
+        
+        left_qpos, right_qpos = obtain_qpos_from_mano_keypoints(pred_left_ee_pose, pred_right_ee_pose, left_mano_hand, right_mano_hand, self.hand_actuation_net)
+
+        # Convert to numpy
+        pred_left_ee_pose = self.tensor_to_numpy(pred_left_ee_pose)
+        pred_right_ee_pose = self.tensor_to_numpy(pred_right_ee_pose)
+        left_mano_hand = self.tensor_to_numpy(left_mano_hand)
+        right_mano_hand = self.tensor_to_numpy(right_mano_hand)
+        
+        return {
+            "action": {
+                "left_ee_pose": pred_left_ee_pose.tolist(),
+                "right_ee_pose": pred_right_ee_pose.tolist(),
+                "left_qpos": left_qpos.tolist(),
+                "right_qpos": right_qpos.tolist(),
+            },
+            "vis": {
+                "left_ee_trans_cam": self.tensor_to_numpy(left_eef_in_cam).tolist() if left_eef_in_cam is not None else None,
+                "right_ee_trans_cam": self.tensor_to_numpy(right_eef_in_cam).tolist() if right_eef_in_cam is not None else None,
+                "pred_3d": self.tensor_to_numpy(pred_3d).tolist() if pred_3d is not None else None,
+            }
+        }
+
+class REPLAYInterface(ModelInterface):
+    """REPLAY inference implementation"""
+    
+    def __init__(self, action):
+
+        self.actions = action
+        self.action_index = 0
+        
+        self._init_history_buffers()
+    
+    def _init_history_buffers(self):
+        """Initialize history buffers for images"""
+        self.rgb_obs_hist = deque(maxlen=120)  # Image history
+        self.action_index = 0
+    
+    def reset_history(self, rgb_obs=None):
+        """Reset all history buffers and optionally initialize with an observation
+        
+        Args:
+            rgb_obs: Optional initial RGB observation to add to history after reset
+        """
+        self._init_history_buffers()  
+        rgb_obs_resized = cv2.resize(rgb_obs, (224, 224))
+        self.rgb_obs_hist.append(rgb_obs_resized)
+    
+    @classmethod
+    def setup(cls, data_path):
+        """Create and initialize REPLAYInterface"""
+        data = pd.read_parquet(data_path)
+        left_eef = pad_to_length(np.stack(data["eef.left.wrist"]), 400)
+        right_eef = pad_to_length(np.stack(data["eef.right.wrist"]), 400)
+        left_mano_hand = pad_to_length(np.stack(data["current_left_mano_parameters"])[:, :6], 400)
+        right_mano_hand = pad_to_length(np.stack(data["current_right_mano_parameters"])[:, :6], 400)
+        # actions = {
+        #     "action.left_eef_position": left_eef[:, :3],
+        #     "action.left_eef_rotation": left_eef[:, 3:],
+        #     "action.right_eef_position": right_eef[:, :3],
+        #     "action.right_eef_rotation": right_eef[:, 3:],
+        #     "action.left_mano_hand_param": left_mano_hand,
+        #     "action.right_mano_hand_param": right_mano_hand,
+        # }
+        actions = np.concatenate((left_eef, right_eef, left_mano_hand, right_mano_hand), axis=1)
+        return cls(actions)
+
+    def action_post_process(self, action_dict, left_ee_pose, right_ee_pose, cam_extrinsics=None):
+        # offset
+        left_wrist_offset = np.linalg.inv(EEF_OFFSET["left_wrist"])
+        right_wrist_offset = np.linalg.inv(EEF_OFFSET["right_wrist"])
+        main_cam_inv = np.linalg.inv(main_cam_transformation)
+
+        # Unapply transforms
+        unnormalized_actions = action_dict
+        # Convert to numpy and format output similar to EgoVLAInterface
+        # Extract first step action for return
+        # left_rot = np.concatenate([
+        #     left_ee_pose[:, 4:],
+        #     left_ee_pose[:, 3:4]
+        # ], axis=1)
+        # # print(rot.shape)
+        # left_rot = R.from_quat(left_rot) 
+        # curr_left_rpy = batched_R_to_rpy(left_rot.as_matrix())
+        # curr_left_ee_pose = np.concatenate([left_ee_pose[:, :3], curr_left_rpy], axis=1)[0]
+
+        # right_rot = np.concatenate([
+        #     right_ee_pose[:, 4:],
+        #     right_ee_pose[:, 3:4]
+        # ], axis=1)
+        # right_rot = R.from_quat(right_rot)
+        # curr_right_rpy = batched_R_to_rpy(right_rot.as_matrix())
+        # curr_right_ee_pose = np.concatenate([right_ee_pose[:, :3], curr_right_rpy], axis=1)[0]
+        
+        # # Try to extract left and right eef poses, predict eef pose is in world frame
+        left_pos = unnormalized_actions["action.left_eef_position"]
+        left_rot = unnormalized_actions["action.left_eef_rotation"]
+        if isinstance(left_pos, torch.Tensor):
+            left_pos = left_pos.cpu().numpy()
+        if isinstance(left_rot, torch.Tensor):
+            left_rot = left_rot.cpu().numpy()
+        left_delta_ee_pose = np.concatenate([left_pos, left_rot], axis=1)
+        left_delta_ee_pose = to_pose(left_delta_ee_pose) # (batch_size, 4, 4)
+        
+    
+        right_pos = unnormalized_actions["action.right_eef_position"]
+        right_rot = unnormalized_actions["action.right_eef_rotation"]
+        if isinstance(right_pos, torch.Tensor):
+            right_pos = right_pos.cpu().numpy()
+        if isinstance(right_rot, torch.Tensor):
+            right_rot = right_rot.cpu().numpy()
+        right_delta_ee_pose = np.concatenate([right_pos, right_rot], axis=1)
+        right_delta_ee_pose = to_pose(right_delta_ee_pose) # (batch_size, 4, 4)
+        # # delta eef pose to abs eef pose in world frame
+        # pred_left_ee_pose = delta2abs(left_delta_ee_pose, curr_left_ee_pose)[1:]
+        # pred_right_ee_pose = delta2abs(right_delta_ee_pose, curr_right_ee_pose)[1:]
+        pred_left_ee_pose = main_cam_inv @ left_delta_ee_pose @ left_wrist_offset
+        pred_right_ee_pose = main_cam_inv @ right_delta_ee_pose @ right_wrist_offset
+        pred_left_ee_pose = cam_frame_poses_to_world_frame(pred_left_ee_pose)
+        pred_right_ee_pose = cam_frame_poses_to_world_frame(pred_right_ee_pose)
+        # quatenion
+        left_rmatrix = pred_left_ee_pose[:, :3, :3]
+        right_rmatrix = pred_right_ee_pose[:, :3, :3]
+        left_rot_quat = R.from_matrix(left_rmatrix).as_quat()
+        right_rot_quat = R.from_matrix(right_rmatrix).as_quat()
+        left_rot_wxyz = np.concatenate([
+                        left_rot_quat[..., 3:4], left_rot_quat[..., :3],
+                    ], axis=-1)
+        right_rot_wxyz = np.concatenate([
+                        right_rot_quat[..., 3:4], right_rot_quat[..., :3],
+                    ], axis=-1)
+        pred_left_ee_pose = np.concatenate([pred_left_ee_pose[:, :3, 3], left_rot_wxyz], axis=1)
+        pred_right_ee_pose = np.concatenate([pred_right_ee_pose[:, :3, 3], right_rot_wxyz], axis=1)
+        # world frame eef pose to cam frame eef pose
+        if cam_extrinsics is not None:
+            inv_cam_extrinsics = np.linalg.inv(cam_extrinsics)
+            left_ee_in_world = np.eye(4)[np.newaxis].repeat(pred_left_ee_pose.shape[0], axis=0)
+            right_ee_in_world = np.eye(4)[np.newaxis].repeat(pred_right_ee_pose.shape[0], axis=0)
+            left_ee_in_world[:, :3, 3] = pred_left_ee_pose[:, :3]
+            left_ee_in_world[:, :3, :3] = left_rmatrix
+            right_ee_in_world[:, :3, 3] = pred_right_ee_pose[:, :3]
+            right_ee_in_world[:, :3, :3] = right_rmatrix
+            left_eef_in_cam = inv_cam_extrinsics @ left_ee_in_world
+            right_eef_in_cam = inv_cam_extrinsics @ right_ee_in_world
+            left_eef_trans_in_cam = left_eef_in_cam[:, :3, 3]
+            right_eef_trans_in_cam = right_eef_in_cam[:, :3, 3]
+            pred_3d = np.concatenate([left_eef_trans_in_cam, right_eef_trans_in_cam], axis=0).transpose(1, 0, 2)
+        else:
+            left_eef_in_cam = None
+            right_eef_in_cam = None
+            pred_3d = None
+
+        # mano params
+        left_mano_hand = unnormalized_actions["action.left_mano_hand_param"]
+        right_mano_hand = unnormalized_actions["action.right_mano_hand_param"]
+        mano_dim = left_mano_hand.shape[1]
+        left_mano_hand = np.pad(left_mano_hand, ((0, 0), (0, MANO_PARAMS_LENGTH - mano_dim)), mode="constant")
+        right_mano_hand = np.pad(right_mano_hand, ((0, 0), (0, MANO_PARAMS_LENGTH - mano_dim)), mode="constant")
+        left_mano_hand = norm_hand_dof(left_mano_hand)
+        right_mano_hand = norm_hand_dof(right_mano_hand)
+        return pred_left_ee_pose, pred_right_ee_pose, left_mano_hand, right_mano_hand, left_eef_in_cam, right_eef_in_cam, pred_3d
+    
+    def infer(self, rgb_obs, left_finger_tip, right_finger_tip, 
+              left_ee_pose, right_ee_pose, qpos, cam_intrinsics,
+              language_instruction=None, task_name=None, 
+              input_hand_dof=None, raw_width=1280, raw_height=720, cam_extrinsics=None):
+        """Perform model inference
+        
+        Args:
+            rgb_obs: Single RGB image (numpy array), will be resized and added to history
+            left_finger_tip: Left finger tip position
+            right_finger_tip: Right finger tip position
+            left_ee_pose: Left end-effector pose
+            right_ee_pose: Right end-effector pose
+            qpos: Joint positions
+            cam_intrinsics: Camera intrinsics matrix
+            language_instruction: Optional language instruction
+            task_name: Optional task name
+            input_hand_dof: Optional input hand DOF flag
+            raw_width: Image width
+            raw_height: Image height
+            cam_extrinsics: Optional camera extrinsics matrix
+            
+        Returns:
+            dict: Formatted response with 'action' and 'vis' keys
+        """
+        actions = self.actions[self.action_index: (self.action_index+16)]
+        # Get action keys from config
+        modality_keys = [
+            "action.left_eef_position",
+            "action.left_eef_rotation",
+            "action.right_eef_position",
+            "action.right_eef_rotation",
+            "action.left_mano_hand_param",
+            "action.right_mano_hand_param",
+            ]
+        
+
+        # Build action dict for unapply
+        action_dict = {}
+        action_idx = 0
+        for key in modality_keys:
+            if key.startswith("action."):
+                subkey = key.replace("action.", "")
+                # Get dimension from metadata
+                # Fallback: assume common dimensions
+                if "position" in subkey:
+                    action_dim = 3
+                elif "rotation" in subkey:
+                    action_dim = 3  # or 6 for 6D rotation
+                elif "gripper" in subkey:
+                    action_dim = 1
+                elif "mano_hand_param" in subkey:
+                    action_dim = 6
+                else:
+                    action_dim = 1
+                action_dict[key] = actions[:, action_idx:action_idx+action_dim]
+                action_idx += action_dim
+        pred_left_ee_pose, pred_right_ee_pose, left_mano_hand, right_mano_hand, \
+            left_eef_in_cam, right_eef_in_cam, pred_3d = self.action_post_process(action_dict, left_ee_pose, right_ee_pose, cam_extrinsics)
+        
+        # Convert to numpy
+        pred_left_ee_pose = self.tensor_to_numpy(pred_left_ee_pose)
+        pred_right_ee_pose = self.tensor_to_numpy(pred_right_ee_pose)
+        left_mano_hand = self.tensor_to_numpy(left_mano_hand)
+        right_mano_hand = self.tensor_to_numpy(right_mano_hand)
+        
+        self.action_index += 1 # update action timestamp index
+        return {
+            "action": {
+                "left_ee_pose": pred_left_ee_pose.tolist(),
+                "right_ee_pose": pred_right_ee_pose.tolist(),
+                "left_mano_hand": left_mano_hand.tolist(),
+                "right_mano_hand": right_mano_hand.tolist(),
+            },
+            "vis": {
+                "left_ee_trans_cam": self.tensor_to_numpy(left_eef_in_cam).tolist() if left_eef_in_cam is not None else None,
+                "right_ee_trans_cam": self.tensor_to_numpy(right_eef_in_cam).tolist() if right_eef_in_cam is not None else None,
+                "pred_3d": self.tensor_to_numpy(pred_3d).tolist() if pred_3d is not None else None,
             }
         }
 

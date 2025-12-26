@@ -13,7 +13,7 @@ from transformers import HfArgumentParser
 from human_plan.vila_train.args import (
     VLATrainingArguments, VLAModelArguments, VLADataArguments
 )
-from human_plan.ego_bench_eval.model_interface import ModelInterface, EgoVLAInterface
+from human_plan.ego_bench_eval.model_interface import ModelInterface, EgoVLAInterface, WAMInterface, REPLAYInterface
 
 
 class WebSocketServer:
@@ -73,9 +73,11 @@ async def main():
     args, remaining_args = parser.parse_known_args()
     
     model_args, data_args, training_args = hf_parser.parse_args_into_dataclasses(remaining_args)
-    
+    config_path = "/mnt/project/world_model/checkpoints/gr00t_new_data_egovla_abs_action_unfreeze_vlm_lr1e-4_w_state_w_vlm_attn_mask_DiT-L/config.yaml"
     print("Loading model...")
-    interface = EgoVLAInterface.setup(args.model_path, model_args, data_args, training_args)
+    # interface = EgoVLAInterface.setup(args.model_path, model_args, data_args, training_args)
+    interface = WAMInterface.setup(config_path, args.model_path, model_args, data_args, training_args)
+    # interface = REPLAYInterface.setup("/mnt/project/world_model/data/RobotData/EgoVLA/data/chunk-000/episode_000001.parquet")
     print("Model loaded")
     
     server = WebSocketServer(interface)

@@ -4,7 +4,8 @@
 
 MODEL_PATH=${1:-$(find checkpoints/ego_vla_checkpoint -type d -name "ckpt-*" -print -quit)}
 PORT=${2:-8765}
-HOST=${3:-localhost}
+HOST=${3:-0.0.0.0}
+# CONFIG_PATH=${4:-$(find checkpoints/ego_vla_checkpoint -type d -name "config.yaml" -print -quit)}
 
 # Source environment if needed
 # source /home/rchal97/code/clean_egovla/isaacsim/setup_conda_env.sh
@@ -17,7 +18,7 @@ echo "Host: $HOST"
 # Shift to get remaining model arguments
 shift 3 2>/dev/null || shift
 
-python human_plan/ego_bench_eval/websocket_server.py \
+python /mnt/home/liukai/EgoVLA/human_plan/ego_bench_eval/websocket_server.py \
     --model_path "$MODEL_PATH" \
     --port "$PORT" \
     --host "$HOST" \
@@ -37,7 +38,7 @@ python human_plan/ego_bench_eval/websocket_server.py \
     --bf16 True \
     --group_by_modality_length False \
     --future_index 1 \
-    --predict_future_step 30 \
+    --predict_future_step 16 \
     --max_action 1 \
     --min_action 0 \
     --add_his_obs_step 5 \

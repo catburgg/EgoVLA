@@ -709,6 +709,68 @@ hand_mano_retarget_net.to("cuda")
 
 from llava.model.language_model.rotation_convert import rot6d_to_rotmat, batch_axis2matrix, batch_matrix2axis
 
+def model_infer(raw_data_dict, model, tokenizer):
+    """Model inference function that outputs ee_pose and mano_hand_parameters
+    
+    Args:
+        raw_data_dict: Input data dictionary
+        model: Model instance
+        tokenizer: Tokenizer instance
+        
+    Returns:
+        left_ee_pose: Left end-effector pose (numpy array)
+        right_ee_pose: Right end-effector pose (numpy array)
+        left_mano_hand: Left hand MANO parameters (N, 15) tensor
+        right_mano_hand: Right hand MANO parameters (N, 15) tensor
+        left_ee_trans_cam: Left EE translation in camera frame (tensor)
+        right_ee_trans_cam: Right EE translation in camera frame (tensor)
+        pred_3d: 3D predictions (tensor)
+    """
+    results = eval_single_sample(
+        raw_data_dict,
+        tokenizer, model,
+        image_width=raw_data_dict["raw_width"],
+        image_height=raw_data_dict["raw_height"]
+    )
+
+    pred, result_img, action_labels, action_masks, loss = results
+
+    pred = torch.tensor(pred, device="cuda", dtype=torch.float32)
+
+    # N, 2, 3
+    pred_3d = pred[:, :6].reshape(-1, 2, 3)
+    # N, 2, 15
+    pred_hand = pred[:, 6:36].reshape(-1, 2, 15)
+
+    # Use Rot 6d
+    # N, 2, 6
+    pred_rot = pred[:, 36:].reshape(-1, 2, 12)
+    pred_rotmat = rot6d_to_rotmat(
+        pred_rot
+    ).view(-1, 2, 3, 3)
+
+    left_ee_pose = ee_pose_from_mano_pose_rotmat(
+        pred_rotmat[:, 0, :], pred_3d[:, 0, :], is_right=False
+    )
+
+    right_ee_pose = ee_pose_from_mano_pose_rotmat(
+        pred_rotmat[:, 1, :], pred_3d[:, 1, :], is_right=True
+    )
+
+    # Extract left and right mano hand parameters
+    left_mano_hand = pred_hand[:, 0, :]  # (N, 15)
+    right_mano_hand = pred_hand[:, 1, :]  # (N, 15)
+
+    return (
+        left_ee_pose,
+        right_ee_pose,
+        left_mano_hand,
+        right_mano_hand,
+        pred_3d[:, 0, :],  # left_ee_trans_cam
+        pred_3d[:, 1, :],  # right_ee_trans_cam
+        pred_3d
+    )
+
 def ik_eval_single_step(
   raw_data_dict,
   model, tokenizer,
