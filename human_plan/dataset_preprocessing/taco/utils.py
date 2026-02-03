@@ -127,7 +127,7 @@ def pkl2hand_info(folder: str, hand: str, frame_skip: int):
 
 
 taco_manolayer_left = ManoLayer(
-    mano_root="mano_v1_2/models",
+    mano_root="/mnt/home/liukai/EgoVLA/mano_v1_2/models",
     use_pca=False,
     ncomps=45,
     flat_hand_mean=True,
@@ -137,7 +137,7 @@ taco_manolayer_left = ManoLayer(
 
 
 taco_manolayer_right = ManoLayer(
-    mano_root="mano_v1_2/models",
+    mano_root="/mnt/home/liukai/EgoVLA/mano_v1_2/models",
     use_pca=False,
     ncomps=45,
     flat_hand_mean=True,
@@ -189,7 +189,7 @@ def get_3d_pos_single_hand(
         side: str = "right"
 ):
   manolayer = ManoLayer(
-      mano_root="mano_v1_2/models",
+      mano_root="man/mnt/home/liukai/EgoVLA/mano_v1_2/models",
       use_pca=False,
       ncomps=45,
       flat_hand_mean=True,

@@ -113,12 +113,10 @@ def train_model(model, train_loader, val_loader, epochs=50, lr=0.001):
 def infer(model, left_mano, right_mano):
     model.eval()
     with torch.no_grad():
-        input_tensor = torch.cat([
-            torch.tensor(left_mano, dtype=torch.float32), 
-            torch.tensor(right_mano, dtype=torch.float32)
-        ], dim=-1).reshape(-1, 30)
-        assert left_mano.shape[-1] == 15
-        assert right_mano.shape[-1] == 15
+        device = next(model.parameters()).device
+        left_mano = left_mano.to(device)
+        right_mano = right_mano.to(device)
+        input_tensor = torch.cat([left_mano, right_mano], dim=-1).reshape(-1, 30)
         predictions = model(input_tensor)
     return predictions.squeeze().detach().cpu().numpy()
 

@@ -31,8 +31,8 @@ parser = HfArgumentParser((VLAModelArguments, VLADataArguments, VLATrainingArgum
 parser.add_argument("--task", type=str, default=None, help="Name of the task.")
 parser.add_argument("--room_idx", type=int, default=None, help="Room Idx")
 parser.add_argument("--table_idx", type=int, default=None, help="Table Idx")
-parser.add_argument("--smooth_weight", type=float, default=None, help="smooth weight")
-parser.add_argument("--hand_smooth_weight", type=float, default=None, help="smooth weight")
+# parser.add_argument("--smooth_weight", type=float, default=None, help="smooth weight")
+# parser.add_argument("--hand_smooth_weight", type=float, default=None, help="smooth weight")
 parser.add_argument("--num_episodes", type=int, default=None, help="episode_label")
 parser.add_argument("--num_trials", type=int, default=None, help="trial label")
 parser.add_argument("--result_saving_path", type=str, default=None, help="result saving path")
@@ -97,8 +97,8 @@ def main():
     # train data are using idxes 0-49, test start from 50
     set_selection = "Test"
     if set_selection == "Train":
-      # curr_random_idx = 0 + task_args.room_idx * task_args.num_trials * task_args.num_episodes
-      assert False
+      curr_random_idx = 0 + task_args.room_idx * task_args.num_trials * task_args.num_episodes
+      # assert False
     elif set_selection == "Test":
       # We used the first 100 random idxes for training
       # Starting from 101th random ides for evaluation

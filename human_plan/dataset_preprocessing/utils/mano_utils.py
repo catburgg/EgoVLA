@@ -33,7 +33,7 @@ MANO_FINGERTIP_VERT_INDICES = {
 }
 
 mano_left = smplx.create(
-  'mano_v1_2/models/MANO_LEFT.pkl',
+  '/mnt/home/liukai/EgoVLA/mano_v1_2/models/MANO_LEFT.pkl',
   "mano",
   use_pca=True,
   is_rhand=False,
@@ -42,7 +42,7 @@ mano_left = smplx.create(
 mano_left.to(device)
 
 mano_right = smplx.create(
-  'mano_v1_2/models/MANO_RIGHT.pkl',
+  '/mnt/home/liukai/EgoVLA/mano_v1_2/models/MANO_RIGHT.pkl',
   "mano",
   use_pca=True,
   is_rhand=True,
@@ -816,7 +816,7 @@ def obtain_mano_pose_otv_inspire_single_step(
   global_rot = torch.tensor(global_rot).to(device).float()
 
   pelvis = RIGHT_PELVIS if is_right else LEFT_PELVIS
-  global_trans = torch.tensor(global_pose[:, :3, -1] - pelvis.cpu().numpy()).float().to(device)
+  global_trans = torch.tensor(global_pose[:, :3, -1] - pelvis.cpu().numpy()).float().to(device) 
 
   return {
     "optimized_mano_rot": global_rot.cpu().numpy(),

@@ -63,7 +63,7 @@ def get_hot3d_data_provider(dataset_root, seq_name):
   object_library_path = os.path.join(dataset_root, "assets")
   # mano_hand_model_path = os.path.join(home, "Downloads")
 
-  mano_hand_model_path = "mano_v1_2/models"
+  mano_hand_model_path = "/mnt/home/liukai/EgoVLA/mano_v1_2/models"
 
   if not os.path.exists(sequence_path) or not os.path.exists(object_library_path):
       print("Invalid input sequence or library path.")

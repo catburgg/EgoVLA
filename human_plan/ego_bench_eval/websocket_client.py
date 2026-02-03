@@ -204,7 +204,8 @@ class BaseClient:
             self.websocket = websockets.sync.client.connect(
                 self.server_url, 
                 max_size=50 * 1024 * 1024,
-                open_timeout=10
+                open_timeout=10,
+                ping_timeout=60,
             )
             self._connected = True
     
@@ -287,7 +288,7 @@ class BaseClient:
         return self.get_action(action_left_arm_qpos, action_right_arm_qpos, 
                               action_left_hand, action_right_hand)
     
-    def _extract_action_from_response(self, response):
+    def _extract_action_frfom_response(self, response):
         """Extract action values from response
         
         BaseClient expects qpos format: left_arm_qpos, right_arm_qpos, left_hand_qpos, right_hand_qpos
@@ -320,19 +321,20 @@ class BaseClient:
             tuple: (result, env_results)
         """
         result = False
+        step_counter = 0
         for i in tqdm.tqdm(range(self.max_horizon)):
             rgb_obs = env_results[0]["fixed_rgb"][0].cpu().numpy()[:, :, :]
+            if step_counter % 3 == 0:
+                response = self.infer(
+                    rgb_obs, env_results[0], self.task_name,
+                    config={"input_hand_dof": self.data_args.input_hand_dof}
+                )
+                left_arm_action, right_arm_action, left_hand_action, right_hand_action = self._extract_action_from_response(response)
             
-            response = self.infer(
-                rgb_obs, env_results[0], self.task_name,
-                config={"input_hand_dof": self.data_args.input_hand_dof}
-            )
-            left_arm_action, right_arm_action, left_hand_action, right_hand_action = self._extract_action_from_response(response)
-            
-            action = self._postprocess_action(
-                left_arm_action, right_arm_action, 
-                left_hand_action, right_hand_action
-            )
+                action = self._postprocess_action(
+                    left_arm_action, right_arm_action, 
+                    left_hand_action, right_hand_action
+                )
             env_results = self.env.step(action)
             if env_results[0]["success"].sum().item() == 1:
                 result = True
@@ -352,7 +354,7 @@ class BaseClient:
             out.write(result_img_3d)
             if frames_output_path is not None:
                 cv2.imwrite(os.path.join(frames_output_path, f"{i}.jpg"), result_img_3d)
-        
+            step_counter += 1
         return result, env_results
     
     def save_results(self, episode_idx, trial_idx, result, env_results):
@@ -437,20 +439,22 @@ class EEFClient(BaseClient):
             is_right=False
         ).detach()
         left_hand3d_kps_forretarget = left_hand3d_kps_forretarget[:, mano_to_inspire_mapping][:, 1:]
+        left_hand3d_kps_forretarget = left_hand3d_kps_forretarget.reshape(-1, 15)
 
         right_hand3d_kps_forretarget = mano_forward_retarget(
             right_denormed_dof,
             is_right=True
         ).detach()
         right_hand3d_kps_forretarget = right_hand3d_kps_forretarget[:, mano_to_inspire_mapping][:, 1:]
+        right_hand3d_kps_forretarget = right_hand3d_kps_forretarget.reshape(-1, 15)
         
         hand_dof = infer(
             hand_actuation_net, 
-            left_hand3d_kps_forretarget.reshape(-1, 15),
-            right_hand3d_kps_forretarget.reshape(-1, 15)
+            left_hand3d_kps_forretarget,
+            right_hand3d_kps_forretarget
         )
-        left_qpos_multi_step = hand_dof[:, :12].detach().cpu().numpy()
-        right_qpos_multi_step = hand_dof[:, 12:].detach().cpu().numpy()
+        left_qpos_multi_step = hand_dof[:, :12]
+        right_qpos_multi_step = hand_dof[:, 12:]
         return left_qpos_multi_step, right_qpos_multi_step
     
     def repeat_smooth_action(self, left_ee_pose, right_ee_pose, left_qpos_multi_step, right_qpos_multi_step):
@@ -525,6 +529,11 @@ class EEFClient(BaseClient):
         
         self.left_ik_controller.reset()
         self.right_ik_controller.reset()
+
+        self.action_hist_left_arm = deque(maxlen=self.hist_len)
+        self.action_hist_right_arm = deque(maxlen=self.hist_len)
+        self.action_hist_left_hand = deque(maxlen=self.hist_len)
+        self.action_hist_right_hand = deque(maxlen=self.hist_len)
         
         for idx in range(num_warmup_steps):
             action = self.get_action_from_eef(
@@ -592,7 +601,6 @@ class EEFClient(BaseClient):
             action_left_hand,
             action_right_hand
         )
-
 
 def main():
     model_args, data_args, training_args, task_args = parser.parse_args_into_dataclasses()

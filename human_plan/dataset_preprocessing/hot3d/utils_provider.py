@@ -26,7 +26,7 @@ object_library_path = os.path.join(hot3d_dataset_path, "assets")
 save_path = os.path.join("playground/hot3d/", SEQ_ID)
 from pathlib import Path
 Path(save_path).mkdir(parents=True, exist_ok=True)
-mano_hand_model_path = "mano_v1_2/models"
+mano_hand_model_path = "/mnt/home/liukai/EgoVLA/mano_v1_2/models"
 
 if not os.path.exists(sequence_path) or not os.path.exists(object_library_path):
     print("Invalid input sequence or library path.")

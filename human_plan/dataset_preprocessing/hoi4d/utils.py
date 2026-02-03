@@ -141,7 +141,7 @@ def parse_single_seq_image(
 
 def get_3d_pos_hand(hand_info):
   manolayer = ManoLayer(
-      mano_root='mano_v1_2/models',
+      mano_root='/mnt/home/liukai/EgoVLA/mano_v1_2/models',
       use_pca=False, ncomps=45, flat_hand_mean=True, side='right'
   )
 

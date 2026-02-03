@@ -67,13 +67,13 @@ async def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--model_path", type=str, required=True)
     parser.add_argument("--port", type=int, default=8765)
-    parser.add_argument("--host", type=str, default="localhost")
+    parser.add_argument("--host", type=str, default="127.0.0.1")
     
     hf_parser = HfArgumentParser((VLAModelArguments, VLADataArguments, VLATrainingArguments))
     args, remaining_args = parser.parse_known_args()
     
     model_args, data_args, training_args = hf_parser.parse_args_into_dataclasses(remaining_args)
-    config_path = "/mnt/project/world_model/checkpoints/gr00t_new_data_egovla_abs_action_unfreeze_vlm_lr1e-4_w_state_w_vlm_attn_mask_DiT-L/config.yaml"
+    config_path = "/mnt/project/world_model/checkpoints/egovla/starvla_qwenMMDiT_bf16_unfreeze_all_no_rope_egovla_WithState/config.yaml"
     print("Loading model...")
     # interface = EgoVLAInterface.setup(args.model_path, model_args, data_args, training_args)
     interface = WAMInterface.setup(config_path, args.model_path, model_args, data_args, training_args)

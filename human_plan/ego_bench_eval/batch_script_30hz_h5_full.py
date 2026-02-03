@@ -38,12 +38,14 @@ smooth_weight = "0.2"
 hand_smooth_weight = "0.8"
 
 # Path to your Bash script
-script_path = "human_plan/ego_bench_eval/fullpretrain_p30_h5_transv2.sh"  # Update this to your script's path
+# script_path = "human_plan/ego_bench_eval/fullpretrain_p30_h5_transv2.sh"  # Update this to your script's path
+script_path = "human_plan/ego_bench_eval/websocket_client.sh"
 
 project_trajs = "0"
 save_frames = "0"
 
 use_per_step_instruction = "0"
+websocket_url = "ws://localhost:8765"
 
 video_saving_path = f"playground_clean_eval/diverse_eval_aug_transv2_difftableroom_12345_hoi4dhot3dholotaco_right_retry/"
 additional_label = f"diverse_eval_aug_transv2_difftableroom_12345_hoi4dhot3dholotaco_right_retry"
@@ -58,10 +60,12 @@ for task_name in tqdm(task_names, desc="Task Name"):
       try:
           # Run the Bash script with the current argument
           print(
-            "bash", script_path, task_name, room_idx, table_idx, smooth_weight, str(num_episodes), str(num_trials), result_saving_path, save_frames, project_trajs, hand_smooth_weight, video_saving_path, additional_label, use_per_step_instruction
+            # "bash", script_path, task_name, room_idx, table_idx, smooth_weight, str(num_episodes), str(num_trials), result_saving_path, save_frames, project_trajs, hand_smooth_weight, video_saving_path, additional_label, use_per_step_instruction
+            "bash", script_path, task_name, room_idx, table_idx, smooth_weight, str(num_episodes), str(num_trials), result_saving_path, save_frames, project_trajs, hand_smooth_weight, video_saving_path, additional_label, websocket_url, use_per_step_instruction
           )
           result = subprocess.run(
-              ["bash", script_path, task_name, room_idx, table_idx, smooth_weight, str(num_episodes), str(num_trials), result_saving_path, save_frames, project_trajs, hand_smooth_weight, video_saving_path, additional_label, use_per_step_instruction ],  # Command to run the Bash script
+              # ["bash", script_path, task_name, room_idx, table_idx, smooth_weight, str(num_episodes), str(num_trials), result_saving_path, save_frames, project_trajs, hand_smooth_weight, video_saving_path, additional_label, use_per_step_instruction ],  # Command to run the Bash script
+              ["bash", script_path, task_name, room_idx, table_idx, smooth_weight, str(num_episodes), str(num_trials), result_saving_path, save_frames, project_trajs, hand_smooth_weight, video_saving_path, additional_label, websocket_url, use_per_step_instruction ],  # Command to run the Bash script
               # capture_output=True,          # Capture the output
               # text=True,                    # Return output as string
               check=True                    # Raise an error if the command fails

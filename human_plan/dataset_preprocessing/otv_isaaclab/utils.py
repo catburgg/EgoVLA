@@ -144,7 +144,7 @@ def extract_success_datadict(data_dict, index):
 main_cam_trans = np.array([0.09, 0.0, 1.7])
 
 # Isaac Lab Convention WXYZ
-main_cam_quat = (0.66446, 0.24184, -0.24184, -0.664464)
+main_cam_quffat = (0.66446, 0.24184, -0.24184, -0.664464)
 main_cam_quat_xyzw = (0.24184, -0.24184, -0.664464, 0.66446)
 # main_cam_quat = (0.9063077870366499, 0.0, 0.42261826174069944, 0.0)
 # main_cam_quat_xyzw = (0.0, 0.42261826174069944, 0.0, 0.9063077870366499, )

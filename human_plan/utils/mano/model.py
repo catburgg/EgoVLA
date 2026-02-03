@@ -4,7 +4,7 @@ import smplx
 from smplx.lbs import blend_shapes, vertices2joints
 
 mano_left = smplx.create(
-  'mano_v1_2/models/MANO_LEFT.pkl',
+  '/mnt/home/liukai/EgoVLA/mano_v1_2/models/MANO_LEFT.pkl',
   "mano",
   use_pca=True,
   is_rhand=False,
@@ -13,7 +13,7 @@ mano_left = smplx.create(
 mano_left.to("cpu")
 
 mano_right = smplx.create(
-  'mano_v1_2/models/MANO_RIGHT.pkl',
+  '/mnt/home/liukai/EgoVLA/mano_v1_2/models/MANO_RIGHT.pkl',
   "mano",
   use_pca=True,
   is_rhand=True,

@@ -29,7 +29,7 @@ from human_plan.dataset_preprocessing.otv_isaaclab.utils import (
 TASK_MAX_HORIZON = {
   "Humanoid-Push-Box-v0": 400,
   "Humanoid-Open-Drawer-v0": 400,
-  "Humanoid-Close-Drawer-v0": 400,
+  "Humanoid-Close-Drawer-v0": 150,
   "Humanoid-Flip-Mug-v0": 400,
   "Humanoid-Pour-Balls-v0": 400,
 
@@ -605,7 +605,7 @@ def process_input(
     language_instruction,
     proprio_input,
     hand_label_place_holder,
-    mask_place_holder,
+    mask_place_holder,           
     data_args.action_tokenizer,
     tokenizer,
     mask_input=data_args.mask_input,
